@@ -165,3 +165,7 @@ t3code2orca sync --t3-url http://nas:3773 --map "/home/me/code=C:\Users\me\code"
 ## 参与开发
 
 `npm test` 跑单元测试，不需要装任何一个应用。端到端测试会在空的主目录里启动真实的 T3 Code 和 Orca，不碰你的数据，跑法和代码结构见 [贡献说明](.github/CONTRIBUTING.md)。
+
+## 许可
+
+[MIT](LICENSE)。
