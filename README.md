@@ -1,8 +1,8 @@
 <p align="center">
   <picture>
-    <source media="(max-width: 600px)" srcset="assets/readme/hero-phone.webp">
-    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/hero-dark.webp">
-    <img src="assets/readme/hero-light.webp" width="100%" alt="T3code2Orca：在一边开的头，到另一边接着聊。左半边是 T3 Code，右半边是 Orca，两边列着同样的三段对话">
+    <source media="(max-width: 600px)" srcset="https://raw.githubusercontent.com/Jafekin/T3code2Orca/main/assets/readme/hero-phone.webp">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Jafekin/T3code2Orca/main/assets/readme/hero-dark.webp">
+    <img src="https://raw.githubusercontent.com/Jafekin/T3code2Orca/main/assets/readme/hero-light.webp" width="100%" alt="T3code2Orca：在一边开的头，到另一边接着聊。左半边是 T3 Code，右半边是 Orca，两边列着同样的三段对话">
   </picture>
 </p>
 
@@ -15,6 +15,7 @@
 </p>
 
 <p align="center">
+  <a href="https://www.npmjs.com/package/t3code2orca"><img src="https://img.shields.io/npm/v/t3code2orca?label=npm&labelColor=1f1f23&color=5b5b64" alt="npm 版本"></a>
   <a href="https://github.com/Jafekin/T3code2Orca/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Jafekin/T3code2Orca/ci.yml?branch=main&label=CI&labelColor=1f1f23" alt="CI 状态"></a>
   <img src="https://img.shields.io/badge/Node.js-%E2%89%A5%2022.13-5b5b64?labelColor=1f1f23" alt="Node.js 22.13 或更新版本">
   <img src="https://img.shields.io/badge/T3%20Code-0.1.17%20%E5%B7%B2%E9%AA%8C%E8%AF%81-5b5b64?labelColor=1f1f23" alt="已用 T3 Code 0.1.17 验证">
@@ -33,9 +34,10 @@
 需要 Node.js 22.13 或更新版本。支持 Windows、macOS、Linux，其中前两个[还没有实机验证](#数据与边界)。本机登录 T3 Code 要用到 `t3` 命令，没有的话在它的欢迎页点 Add to PATH。
 
 ```sh
-git clone https://github.com/Jafekin/T3code2Orca.git && cd T3code2Orca
-npm install && npm run build && npm link
+npm install -g t3code2orca
 ```
+
+不想全局安装时，把下面命令里的 `t3code2orca` 换成 `npx t3code2orca` 即可。
 
 T3 Code 照常打开；Orca 打开桌面版，或运行 `orca serve`（Linux 上是 `orca-ide serve`）。然后看一遍计划，这一步什么都不会改：
 
@@ -47,9 +49,9 @@ t3code2orca to-orca --dry-run
 
 <p align="center">
   <picture>
-    <source media="(max-width: 600px)" srcset="assets/readme/both-phone.webp">
-    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/both-dark.webp">
-    <img src="assets/readme/both-light.webp" width="100%" alt="同一段对话「修复登录超时」：左边是 T3 Code 里原来的线程，右边是迁到 Orca 后的聊天标签页，消息相同，还列出了读文件、改文件和跑命令的记录">
+    <source media="(max-width: 600px)" srcset="https://raw.githubusercontent.com/Jafekin/T3code2Orca/main/assets/readme/both-phone.webp">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Jafekin/T3code2Orca/main/assets/readme/both-dark.webp">
+    <img src="https://raw.githubusercontent.com/Jafekin/T3code2Orca/main/assets/readme/both-light.webp" width="100%" alt="同一段对话「修复登录超时」：左边是 T3 Code 里原来的线程，右边是迁到 Orca 后的聊天标签页，消息相同，还列出了读文件、改文件和跑命令的记录">
   </picture>
 </p>
 

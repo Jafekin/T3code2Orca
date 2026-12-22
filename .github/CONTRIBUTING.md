@@ -38,3 +38,14 @@ CI 用哪个版本的应用写在 [ci.yml](workflows/ci.yml) 里，手动触发�
 | `src/t3/`、`src/orca/` | 两个应用的连接和接口 |
 | `src/sessions/` | 读写 agent 的会话文件 |
 | `assets/readme/src/` | README 配图的源文件，导出命令写在每个文件开头 |
+
+## 发布
+
+推送 `v*` 标签会触发 [release.yml](workflows/release.yml)：跑完测试后发布到 npm，并附上 `.tgz` 创建 GitHub Release。
+
+```sh
+npm version patch   # 或 minor / major
+git push origin main --follow-tags
+```
+
+首次发布需在仓库 Secrets 中配置 `NPM_TOKEN`（或本地 `npm publish` 一次）；包创建后可在 npmjs.com 的 Package Settings → Trusted Publisher 绑定本仓库的 `release.yml`，之后无需密钥即可通过 OIDC 发布。

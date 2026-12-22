@@ -3,6 +3,15 @@
   "version": "0.1.0",
   "description": "Two-way migration and sync between T3 Code and Orca: projects, worktrees and agent conversations.",
   "license": "MIT",
+  "author": "Jafekin",
+  "homepage": "https://github.com/Jafekin/T3code2Orca#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Jafekin/T3code2Orca.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Jafekin/T3code2Orca/issues"
+  },
   "type": "module",
   "bin": {
     "t3code2orca": "dist/cli.js"

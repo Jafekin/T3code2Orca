@@ -1,0 +1,69 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: ci
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - name: Verify tag matches package.json
+        run: |
+          expected="v$(node -p "JSON.parse(fs.readFileSync('./package.json', 'utf8')).version")"
+          if [ "$GITHUB_REF_NAME" != "$expected" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match package.json version $expected"
+            exit 1
+          fi
+      - name: Ensure npm 11.5+
+        run: npm install -g npm@latest
+      - run: npm ci
+      - name: Pack tarball
+        id: pack
+        run: |
+          tarball="$(npm pack --silent | tail -n 1)"
+          test -f "$tarball"
+          echo "tarball=$tarball" >> "$GITHUB_OUTPUT"
+      - name: Publish to npm
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          version="$(node -p "JSON.parse(fs.readFileSync('./package.json', 'utf8')).version")"
+          if npm view "t3code2orca@$version" version >/dev/null 2>&1; then
+            echo "t3code2orca@$version is already published on npm."
+            exit 0
+          fi
+          userconfig="$RUNNER_TEMP/release.npmrc"
+          trap 'rm -f "$userconfig"' EXIT
+          if [ -n "$NPM_TOKEN" ]; then
+            printf '//registry.npmjs.org/:_authToken=%s\n' "$NPM_TOKEN" > "$userconfig"
+            chmod 600 "$userconfig"
+            export NPM_CONFIG_USERCONFIG="$userconfig"
+          fi
+          npm publish "./${{ steps.pack.outputs.tarball }}" --provenance --access public
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tarball="./${{ steps.pack.outputs.tarball }}"
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "$tarball" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "$tarball" --title "$GITHUB_REF_NAME" --generate-notes
+          fi
