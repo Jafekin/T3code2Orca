@@ -1,0 +1,28 @@
+<!doctype html>
+<!-- 同一段对话在两个应用里：
+       python3 <readme-bones>/scripts/render.py html assets/readme/src/both.html assets/readme/both.webp --size 1200x730 --themes light,dark --phone 720x1060
+     shots/ 是两个应用的真实界面：空的主目录、演示数据，在 T3 Code 0.1.17 里导入，再用 t3code2orca to-orca 迁到 Orca 1.4.318。 -->
+<html lang="zh-CN">
+<meta charset="utf-8"><title>同一段对话在两个应用里</title>
+<link rel="stylesheet" href="cards.css">
+<style>
+  .side { position:absolute; top:0; width:600px; height:100%; padding:32px 32px 0; overflow:hidden; }
+  .side.right { left:600px; }
+  h2 { font-size:34px; line-height:44px; font-weight:800; white-space:nowrap; } h2 small { margin-left:14px; font-size:23px; font-weight:700; color:var(--quiet-left); } .right h2 small { color:var(--quiet-right); }
+  .shot { margin-top:22px; width:536px; border-radius:16px 16px 0 0; overflow:hidden; } .shot img { display:block; width:100%; }
+  .dark, .phone { display:none !important; }
+  :root[data-theme=dark] .dark { display:block !important; } :root[data-theme=dark] .light { display:none !important; }
+  @media (max-width:800px) {
+    .card { background:linear-gradient(180deg, var(--left) 50%, var(--right) 50%); }
+    .side, .side.right { left:0; width:720px; height:50%; padding:28px 24px 0; } .side.right { top:50%; }
+    h2 { font-size:40px; line-height:52px; } h2 small { font-size:28px; }
+    .shot { width:672px; margin-top:18px; border-radius:22px 22px 0 0; }
+    .light, .dark { display:none !important; } .phone { display:block !important; }
+  }
+</style>
+<body><div class="card">
+  <section class="side left"><h2>T3 Code<small>原来的线程</small></h2>
+    <div class="shot"><img class="light" src="shots/t3-light.webp" alt=""><img class="dark" src="shots/t3-dark.webp" alt=""><img class="phone" src="shots/t3-phone.webp" alt=""></div></section>
+  <section class="side right"><h2>Orca<small>迁过来的聊天标签页</small></h2>
+    <div class="shot"><img class="light" src="shots/orca-light.webp" alt=""><img class="dark" src="shots/orca-dark.webp" alt=""><img class="phone" src="shots/orca-phone.webp" alt=""></div></section>
+</div></body></html>

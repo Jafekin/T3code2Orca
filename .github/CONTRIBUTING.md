@@ -1,0 +1,40 @@
+# 参与开发
+
+使用本工具只要 Node.js 22.13，开发要 22.18 或更新版本：源码和测试是直接运行的 TypeScript。
+
+```sh
+npm install
+node src/cli.ts status     # 直接运行源码
+npm run check              # 类型检查
+npm test                   # 单元测试，三个系统通用
+```
+
+## 端到端测试
+
+在一个空的主目录里启动真实的 T3 Code 和 Orca，agent 用替身代替，不碰你的数据，也不消耗额度（仅 Linux）：
+
+```sh
+T3_BIN=~/.local/bin/t3 ORCA_BIN=/opt/orca-server/bin/orca-ide npm run test:e2e
+```
+
+`ORCA_BIN` 来自 [Orca 发布页](https://github.com/stablyai/orca/releases)的 `orca-server-linux-*.tar.gz`。每个测试文件各起一套应用，约占 1 GB 内存，同时最多跑两个。
+
+| 环境变量 | 作用 |
+| --- | --- |
+| `E2E_TMP` | 临时目录，默认 `/tmp`。`/tmp` 在内存里时指到磁盘上，路径要短 |
+| `E2E_KEEP` | 设置后保留临时目录，方便排查 |
+| `CLAUDE_BIN`、`CODEX_BIN` | 设置后用真实的 CLI 对着本地假 API 续聊，确认写出的会话文件有效 |
+
+两个应用启动时自己也会运行 agent CLI，看它能做什么。替身（`test/e2e/stand-in.ts`）记下它们问了什么，测试据此判断有没有真的加载对话。
+
+CI 用哪个版本的应用写在 [ci.yml](workflows/ci.yml) 里，手动触发时可以临时换。换掉默认版本时，README 顶部的徽章一起改。
+
+## 代码结构
+
+| 位置 | 内容 |
+| --- | --- |
+| `src/plan.ts` | 比较两边、决定改什么。纯函数，规则都在这里 |
+| `src/apply.ts` | 执行计划 |
+| `src/t3/`、`src/orca/` | 两个应用的连接和接口 |
+| `src/sessions/` | 读写 agent 的会话文件 |
+| `assets/readme/src/` | README 配图的源文件，导出命令写在每个文件开头 |

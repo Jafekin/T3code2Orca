@@ -1,40 +1,90 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/readme/hero-phone.webp">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/hero-dark.webp">
+    <img src="assets/readme/hero-light.webp" width="100%" alt="T3code2Orca：在一边开的头，到另一边接着聊。左半边是 T3 Code，右半边是 Orca，两边列着同样的三段对话">
+  </picture>
+</p>
 
-# t3code2orca
+<p align="center">
+  <a href="#安装"><b>安装</b></a> ·
+  <a href="#迁移什么">迁移什么</a> ·
+  <a href="#同步规则">同步规则</a> ·
+  <a href="#两个应用在不同机器上">两台机器</a> ·
+  <a href="#数据与边界">边界</a>
+</p>
 
-在 [T3 Code](https://t3.codes) 和 [Orca](https://github.com/stablyai/orca) 之间双向迁移、持续同步项目和 agent 对话。支持 Windows、macOS、Linux，两个应用也可以在不同的机器上。
+<p align="center">
+  <a href="https://github.com/Jafekin/T3code2Orca/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Jafekin/T3code2Orca/ci.yml?branch=main&label=CI&labelColor=1f1f23" alt="CI 状态"></a>
+  <img src="https://img.shields.io/badge/Node.js-%E2%89%A5%2022.13-5b5b64?labelColor=1f1f23" alt="Node.js 22.13 或更新版本">
+  <img src="https://img.shields.io/badge/T3%20Code-0.1.17%20%E5%B7%B2%E9%AA%8C%E8%AF%81-5b5b64?labelColor=1f1f23" alt="已用 T3 Code 0.1.17 验证">
+  <img src="https://img.shields.io/badge/Orca-1.4.318%20%E5%B7%B2%E9%AA%8C%E8%AF%81-5b5b64?labelColor=1f1f23" alt="已用 Orca 1.4.318 验证">
+</p>
 
-```sh
-t3code2orca to-orca          # 迁移：T3 Code → Orca
-t3code2orca to-t3            # 迁移：Orca → T3 Code
-t3code2orca sync --watch     # 双向同步，一直运行
-```
+<h3 align="center">在 <a href="https://t3.codes">T3 Code</a> 和 <a href="https://github.com/stablyai/orca">Orca</a> 之间双向迁移、持续同步项目和 agent 对话的命令行工具。</h3>
 
-每条命令都先列出要做的改动，确认后才执行。重复运行不会产生重复内容。
+<p align="center">
+  两个应用自己也能翻出本机的历史对话，但标题、worktree、置顶和 PR 不会跟过去，之后也不会同步。<br>
+  运行时两个应用都要开着，可以在同一台机器上，也可以在两台。
+</p>
 
 ## 安装
 
-需要 Node.js 22.13 或更新版本。
+需要 Node.js 22.13 或更新版本。支持 Windows、macOS、Linux，其中前两个[还没有实机验证](#数据与边界)。本机登录 T3 Code 要用到 `t3` 命令，没有的话在它的欢迎页点 Add to PATH。
 
 ```sh
-npm install
-npm run build
-npm link
+git clone https://github.com/Jafekin/T3code2Orca.git && cd T3code2Orca
+npm install && npm run build && npm link
 ```
 
-## 使用
-
-先启动两个应用：T3 Code 照常打开；Orca 打开桌面版，或运行 `orca serve`（Linux 上是 `orca-ide serve`）。
+T3 Code 照常打开；Orca 打开桌面版，或运行 `orca serve`（Linux 上是 `orca-ide serve`）。然后看一遍计划，这一步什么都不会改：
 
 ```sh
-t3code2orca status                      # 两边各有什么、已关联多少
-t3code2orca to-orca --dry-run           # 只看计划
-t3code2orca to-orca -p myapp            # 只迁移一个项目
-t3code2orca to-t3 --since 7d            # 只要最近 7 天的对话
-t3code2orca sync --watch --yes          # 不再询问，每 60 秒同步一次
+t3code2orca to-orca --dry-run
 ```
 
-全部选项见 `t3code2orca --help`。
+## 效果
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="assets/readme/both-phone.webp">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/both-dark.webp">
+    <img src="assets/readme/both-light.webp" width="100%" alt="同一段对话「修复登录超时」：左边是 T3 Code 里原来的线程，右边是迁到 Orca 后的聊天标签页，消息相同，还列出了读文件、改文件和跑命令的记录">
+  </picture>
+</p>
+
+<p align="center"><sub>两边都是真实界面，对话是演示数据。右边由下面这条命令迁过去。</sub></p>
+
+运行 `t3code2orca to-orca -p shop-web`，先列出计划，按 `y` 才执行：
+
+```text
+T3 Code laptop 0.1.17, http://127.0.0.1:3773   Orca laptop 1.4.318, /home/me/.config/orca
+
+shop-web
+  → Orca    add project /home/me/code/shop-web
+  → Orca    open chat "修复登录超时" (Claude, same session)
+  → Orca    open chat "给订单列表加分页" (Codex, same session)
+  → Orca    open chat "设计缓存方案" (Antigravity, copied session)
+  → Orca    open chat "退款流程" (Claude, same session)
+
+Apply 5 changes? [y/N] y
+```
+
+再跑一遍只会得到 `Nothing to do.`，不会产生重复内容。
+
+## 用法
+
+| 想做什么 | 命令 |
+| --- | --- |
+| 从 T3 Code 迁到 Orca | `t3code2orca to-orca` |
+| 从 Orca 迁到 T3 Code | `t3code2orca to-t3` |
+| 两边一直保持一致，每 60 秒一次 | `t3code2orca sync --watch --yes` |
+| 看两边各有什么、已关联多少 | `t3code2orca status` |
+| 只处理一个项目 | 加 `-p myapp` |
+| 只要最近 7 天用过的对话 | 加 `--since 7d` |
+| 在脚本里用：不询问，输出 JSON | 加 `--yes --json` |
+
+退出码 0 表示都做完了，1 表示出错或有改动没成功，重跑同一条命令会补上剩下的。全部选项见 `t3code2orca --help`。
 
 ## 迁移什么
 
@@ -49,17 +99,17 @@ t3code2orca sync --watch --yes          # 不再询问，每 60 秒同步一次
 
 不迁移：设置、登录状态和密钥、定时任务、项目脚本、归档状态。
 
-聊天标签页是静置创建的，发出第一条消息之前不会启动 agent，也不消耗额度。
+迁过去的标签页先静置着，你发出第一条消息，agent 才会接上对话、开始消耗额度。
 
 ### 对话怎么过去
 
 计划里每个对话后面的括号写明用的是哪种方式。
 
-| 方式 | 何时使用 | 保留什么 |
-| --- | --- | --- |
-| **same session** | 两个应用都能打开 agent 自己的会话文件：Claude、Codex 等 | 全部上下文，包括工具调用 |
-| **copied session** | T3 Code 的 Antigravity 对话。T3 Code 把它们放在私有目录，所以复制一份到 `~/.gemini/antigravity-cli` | 全部上下文，包括工具调用 |
-| **messages only** | 其他情况：另一台机器、Orca 不能续聊的 agent、T3 Code 自带导入够不到的旧对话 | 双方说的话；不含工具调用和附件 |
+| 方式 | 何时使用，保留什么 |
+| --- | --- |
+| **same session** | 两个应用都能打开 agent 自己的会话文件：Claude、Codex 等。<br>保留全部上下文，包括工具调用 |
+| **copied session** | T3 Code 的 Antigravity 对话。T3 Code 把它们放在私有目录，所以复制一份给 Orca。<br>同样保留全部上下文 |
+| **messages only** | 其他情况：另一台机器、Orca 不能续聊的 agent、T3 Code 自带导入够不到的旧对话。<br>只保留双方说的话，不含工具调用和附件 |
 
 “messages only” 的对话到 Orca 后由 Claude 或 Codex 续聊（`--text-agent` 可指定）；到 T3 Code 后以受监督模式（approval-required）运行，需要时可自行放开。
 
@@ -92,48 +142,26 @@ t3code2orca sync --t3-url http://nas:3773 --t3-code XXXXXXXXXXXX
 t3code2orca sync --t3-url http://nas:3773 --map "/home/me/code=C:\Users\me\code"
 ```
 
-## 注意
+## 数据与边界
 
-- **不要在两个应用里同时跑同一个共享会话。** Codex 不锁会话，同时写入会让内容分叉。
-- **界面可能比 agent 知道的少。** 共享会话在一边继续后，另一边的界面不一定显示新增的几轮，但 agent 续聊时读的是完整会话。
-- **Orca 用它自己的登录。** 在 Orca 里续聊前，要在那台机器上登录相应的 agent。
-- **两个应用更新很快。** 本工具用的是它们自己的客户端接口，不是公开 API。已在 Linux 上验证 T3 Code 0.1.17 和 Orca 1.4.318；Windows 和 macOS 部分按两个应用的源码实现，还没有实机验证，第一次使用请先加 `--dry-run`。T3 Code 协议版本不符时会直接停止，不做改动。
+> [!WARNING]
+> 不要在两个应用里同时跑同一个共享会话。Codex 不锁会话，同时写入会让内容分叉。
 
-## 它动了哪些东西
-
-只通过两个应用自己的接口写入，从不直接改它们的数据库。除此之外只新建文件：
+只通过两个应用自己的接口写入，从不直接改它们的数据库，也不连接其他任何服务。除此之外只新建这些文件：
 
 - `~/.claude/projects`、`~/.codex/sessions`：“messages only” 对话的新会话文件
 - `~/.gemini/antigravity-cli`：Antigravity 对话的副本，不含登录凭据
-- 自己的状态目录：关联记录，以及远程 T3 Code 的登录令牌（仅本用户可读）
+- 自己的状态目录：关联记录，以及远程 T3 Code 的登录令牌（仅本用户可读）。Linux 在 `~/.local/state/t3code2orca`，macOS 在 `~/Library/Application Support/t3code2orca`，Windows 在 `%LOCALAPPDATA%\t3code2orca`
 
-| 系统 | 状态目录 |
-| --- | --- |
-| Linux | `~/.local/state/t3code2orca` |
-| macOS | `~/Library/Application Support/t3code2orca` |
-| Windows | `%LOCALAPPDATA%\t3code2orca` |
+本机登录两个应用用的临时凭据在每次运行结束时撤销。卸载用 `npm rm -g t3code2orca`，再删掉状态目录；已经迁过去的项目和对话会留着。
 
-本机登录 T3 Code 和 Orca 用的临时凭据在每次运行结束时撤销。
+已知的限制：
 
-## 开发
+- **Windows 和 macOS 还没有实机验证。** 单元测试在三个系统上都跑，和真实应用的端到端测试只在 Linux 上跑。
+- **应用大改版后可能要等更新。** 本工具用的是它们自己的客户端接口，不是公开 API。T3 Code 协议版本不符时会直接停止，不做改动。
+- **界面可能比 agent 知道的少。** 共享会话在一边继续后，另一边的界面不一定显示新增的几轮，但 agent 续聊时读的是完整会话。
+- **Orca 用它自己的登录。** 在 Orca 里续聊前，要在那台机器上登录相应的 agent。
 
-```sh
-node src/cli.ts status     # 直接运行源码
-npm run check              # 类型检查
-npm test                   # 单元测试，三个系统通用
-```
+## 参与开发
 
-端到端测试在一个空的主目录里启动真实的 T3 Code 和 Orca，agent 用替身代替，不碰你的数据（仅 Linux）：
-
-```sh
-T3_BIN=~/.local/bin/t3 ORCA_BIN=/opt/orca-server/bin/orca-ide npm run test:e2e
-```
-
-每个测试文件各起一套，约占 1 GB 内存，同时最多跑两个。再设置 `CLAUDE_BIN` 和 `CODEX_BIN`，会用真实的 CLI 对着本地假 API 续聊，确认写出的会话文件有效。
-
-| 位置 | 内容 |
-| --- | --- |
-| `src/plan.ts` | 比较两边、决定改什么。纯函数，规则都在这里 |
-| `src/apply.ts` | 执行计划 |
-| `src/t3/`、`src/orca/` | 两个应用的连接和接口 |
-| `src/sessions/` | 读写 agent 的会话文件 |
+`npm test` 跑单元测试，不需要装任何一个应用。端到端测试会在空的主目录里启动真实的 T3 Code 和 Orca，不碰你的数据，跑法和代码结构见 [贡献说明](.github/CONTRIBUTING.md)。

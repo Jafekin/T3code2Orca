@@ -1,4 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#db2777"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="32" font-weight="600" fill="#ffffff">T</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- A T that is an orca's tail, rising from the water: T3 Code on the left, Orca on the right. -->
+  <path fill="#e9e9ec" d="M250 0h146a116 116 0 0 1 116 116v280a116 116 0 0 1-116 116H250z"/>
+  <path fill="#1f1f23" d="M256 0H116A116 116 0 0 0 0 116v280a116 116 0 0 0 116 116h140z"/>
+  <path fill="#1f1f23" d="M256 138C264 119 288 110 318 107C378 101 436 104 488 120C448 126 410 138 378 156C328 185 300 240 300 310C300 366.2 312.7 417.8 335.5 461.3C304.3 457.7 275.9 450.6 256 440L250 436V148z"/>
+  <path fill="#fff" d="M256 138C248 119 224 110 194 107C134 101 76 104 24 120C64 126 102 138 134 156C184 185 212 240 212 310C212 349.8 205.7 387.2 193.9 421.1C218.1 425.1 239.8 431.4 256 440z"/>
 </svg>
