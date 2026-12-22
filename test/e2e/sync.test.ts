@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { after, before, describe, test } from "node:test";
 
+import { OrcaApi } from "../../src/orca/api.ts";
 import { Harness, missing, talk, texts } from "./harness.ts";
 
 describe("T3 Code and Orca on one machine", { skip: missing }, () => {
@@ -229,5 +230,16 @@ describe("T3 Code and Orca on one machine", { skip: missing }, () => {
     const { output } = app.run("sync", "--dry-run", "--since", "90d");
     assert.doesNotMatch(output, /Ancient|Design cache|Orca name/);
     assert.equal((await app.t3Threads()).length, before.length);
+  });
+
+  test("a chat opened without the pairing starts its agent, and that is noticed", async () => {
+    assert.deepEqual(app.agentLaunches(), []);
+    const { connection } = app.orca;
+    const unpaired = Object.create(connection, { paired: { value: async () => connection } });
+    const { workspaces } = await app.orca.read();
+    const workspaceId = workspaces.find((entry) => entry.path === beta)!.id;
+    const { id: session } = await app.chat("Refactor beta");
+    await new OrcaApi(unpaired).openChat({ workspaceId, agent: "codex", session });
+    await app.until("Codex", () => assert.notDeepEqual(app.agentLaunches(), []));
   });
 });

@@ -32,6 +32,7 @@ import { isProcessAlive } from "../../src/util/files.ts";
 import { sleep, stableUuid } from "../../src/util/misc.ts";
 
 const CLI = new URL("../../src/cli.ts", import.meta.url).pathname;
+const STAND_IN = new URL("stand-in.ts", import.meta.url).pathname;
 
 export const missing =
   process.env["T3_BIN"] && process.env["ORCA_BIN"]
@@ -107,11 +108,16 @@ export class Harness {
     symlinkSync(process.env["T3_BIN"]!, join(bin, "t3"));
     symlinkSync(process.env["ORCA_BIN"]!, join(bin, "orca-ide"));
     writeFileSync(this.launches, "");
-    const versions = { claude: "2.1.354 (Claude Code)", codex: "codex-cli 0.162.1", agy: "1.5.22" };
-    for (const [name, version] of Object.entries(versions)) {
-      const script = `#!/bin/sh\ncase "$*" in *version*) echo "${version}"; exit 0;; esac\necho "${name} $*" >> "${this.launches}"\nexit 1\n`;
+    for (const name of ["claude", "codex", "agy"]) {
+      const command = [process.execPath, STAND_IN, name, this.launches];
+      const script = `#!/bin/sh\nexec ${command.map((part) => `"${part}"`).join(" ")} "$@"\n`;
       writeFileSync(join(bin, name), script);
       chmodSync(join(bin, name), 0o755);
+    }
+    // Both apps look for agents where a login shell does. Debian's /etc/profile resets PATH, which
+    // would lead them to the real ones installed on this machine.
+    for (const home of [this.home, this.t3UserHome]) {
+      writeFileSync(join(home, ".profile"), `export PATH="${bin}:$PATH"\n`);
     }
     const env: Record<string, string> = {
       HOME: this.home,
@@ -228,11 +234,16 @@ export class Harness {
     return new Watcher(spawn(process.execPath, [CLI, ...args], { stdio: "pipe" }));
   }
 
-  /** Agent CLIs started, apart from the look T3 Code takes at what each one can do. */
+  /**
+   * Agent CLIs started for a conversation. The apps also start them to see what each one can do,
+   * and Orca to save a chat's name in Codex.
+   */
   agentLaunches(): string[] {
+    const other =
+      /^claude .*--no-session-persistence|^codex app-server (?!thread\/(start|resume|fork)$)/;
     return readFileSync(this.launches, "utf8")
       .split("\n")
-      .filter((line) => line !== "" && !line.includes("--no-session-persistence"));
+      .filter((line) => line !== "" && !other.test(line));
   }
 
   // Fixtures
