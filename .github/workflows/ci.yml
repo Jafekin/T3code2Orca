@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      t3:
+        description: T3 Code version for the end-to-end tests
+      orca:
+        description: Orca version for the end-to-end tests
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        node: [22, 24]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - run: npm run check
+      - run: npm test
+      - run: npm run build
+      - run: node dist/cli.js --help
+
+  # Against the real T3 Code and Orca servers.
+  e2e:
+    runs-on: ubuntu-latest
+    env:
+      T3_VERSION: ${{ inputs.t3 || '0.1.17' }}
+      ORCA_VERSION: ${{ inputs.orca || '1.4.318' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Get both apps
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/t3" "$RUNNER_TEMP/orca"
+          gh release download "v$T3_VERSION" --repo pingdotgg/t3code \
+            --pattern "t3-$T3_VERSION-linux-x64.tar.gz" --output - |
+            tar -xz -C "$RUNNER_TEMP/t3" --strip-components=1
+          gh release download "v$ORCA_VERSION" --repo stablyai/orca \
+            --pattern orca-server-linux-x64.tar.gz --output - |
+            tar -xz -C "$RUNNER_TEMP/orca" --strip-components=1
+      - name: End-to-end tests
+        run: |
+          export T3_BIN="$RUNNER_TEMP/t3/t3" ORCA_BIN="$RUNNER_TEMP/orca/bin/orca-ide"
+          npm run test:e2e

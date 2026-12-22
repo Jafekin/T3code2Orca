@@ -1,0 +1,38 @@
+{
+  "name": "t3code2orca",
+  "version": "0.1.0",
+  "description": "Two-way migration and sync between T3 Code and Orca: projects, worktrees and agent conversations.",
+  "type": "module",
+  "bin": {
+    "t3code2orca": "dist/cli.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "check": "tsc --noEmit",
+    "test": "node --test \"test/*.test.ts\"",
+    "test:e2e": "node --test --test-concurrency=2 \"test/e2e/*.test.ts\"",
+    "prepack": "npm run build"
+  },
+  "keywords": [
+    "t3code",
+    "orca",
+    "claude-code",
+    "codex",
+    "antigravity",
+    "migration",
+    "sync"
+  ],
+  "dependencies": {
+    "tweetnacl": "^1.0.3"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "typescript": "^7.1.2"
+  }
+}
