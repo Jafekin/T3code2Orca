@@ -9,12 +9,13 @@ import { execFile } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { promisify } from "node:util";
 
 import { writeTextSession } from "../../src/sessions/text.ts";
 import { stableUuid } from "../../src/util/misc.ts";
+import { realPath } from "../../src/util/paths.ts";
 import { talk } from "./harness.ts";
 
 const WORDS = ["What is the plan?", "First the parser.", "Do that.", "The parser is done."];
@@ -90,13 +91,13 @@ describe("sessions this tool writes", () => {
     });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-    root = mkdtempSync(join(process.env["E2E_TMP"] ?? "/tmp", "t2o-"));
+    root = realPath(mkdtempSync(join(process.env["E2E_TMP"] ?? "/tmp", "t2o-")));
     project = join(root, "project");
     for (const dir of [project, join(root, ".claude"), join(root, ".codex")]) mkdirSync(dir);
     process.env["CLAUDE_CONFIG_DIR"] = join(root, ".claude");
     process.env["CODEX_HOME"] = join(root, ".codex");
     env = {
-      ...{ HOME: root, PATH: "/usr/local/bin:/usr/bin:/bin", LANG: "C.UTF-8" },
+      ...{ HOME: root, PATH: `${dirname(process.execPath)}:/usr/local/bin:/usr/bin:/bin`, LANG: "C.UTF-8" },
       CLAUDE_CONFIG_DIR: join(root, ".claude"),
       CODEX_HOME: join(root, ".codex"),
       ANTHROPIC_BASE_URL: url,

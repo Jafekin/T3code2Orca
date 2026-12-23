@@ -11,13 +11,13 @@ npm test                   # 单元测试，三个系统通用
 
 ## 端到端测试
 
-在一个空的主目录里启动真实的 T3 Code 和 Orca，agent 用替身代替，不碰你的数据，也不消耗额度（仅 Linux）：
+在一个空的主目录里启动真实的 T3 Code 和 Orca，agent 用替身代替，不碰你的数据，也不消耗额度（Linux、macOS）：
 
 ```sh
 T3_BIN=~/.local/bin/t3 ORCA_BIN=/opt/orca-server/bin/orca-ide npm run test:e2e
 ```
 
-`ORCA_BIN` 来自 [Orca 发布页](https://github.com/stablyai/orca/releases)的 `orca-server-linux-*.tar.gz`。每个测试文件各起一套应用，约占 1 GB 内存，同时最多跑两个。
+Linux 上的 `ORCA_BIN` 来自 [Orca 发布页](https://github.com/stablyai/orca/releases)的 `orca-server-linux-*.tar.gz`；macOS 上指到已安装的 `orca`（如 `/usr/local/bin/orca`）或 `/Applications/Orca.app`。每个测试文件各起一套应用，约占 1 GB 内存，同时最多跑两个。
 
 | 环境变量 | 作用 |
 | --- | --- |

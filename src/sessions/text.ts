@@ -138,7 +138,6 @@ function codexSession(session: TextSession, messages: Message[], cwd: string) {
         originator: "t3code2orca",
         cli_version: "0.160.0",
         source: "cli",
-        model_provider: "openai",
         ...(session.branch ? { git: { branch: session.branch } } : {}),
       },
     },

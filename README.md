@@ -31,7 +31,7 @@
 
 ## 安装
 
-需要 Node.js 22.13 或更新版本。支持 Windows、macOS、Linux，其中前两个[还没有实机验证](#数据与边界)。本机登录 T3 Code 要用到 `t3` 命令，没有的话在它的欢迎页点 Add to PATH。
+需要 Node.js 22.13 或更新版本。支持 macOS、Linux、Windows，其中 Windows [还没有实机验证](#数据与边界)。本机登录 T3 Code 要用到 `t3` 命令，没有的话在它的欢迎页点 Add to PATH。
 
 ```sh
 npm install -g t3code2orca
@@ -159,7 +159,7 @@ t3code2orca sync --t3-url http://nas:3773 --map "/home/me/code=C:\Users\me\code"
 
 已知的限制：
 
-- **Windows 和 macOS 还没有实机验证。** 单元测试在三个系统上都跑，和真实应用的端到端测试只在 Linux 上跑。
+- **Windows 还没有实机验证。** 单元测试在三个系统上都跑，和真实应用的端到端测试已在 Linux 和 macOS 上跑过。
 - **应用大改版后可能要等更新。** 本工具用的是它们自己的客户端接口，不是公开 API。T3 Code 协议版本不符时会直接停止，不做改动。
 - **界面可能比 agent 知道的少。** 共享会话在一边继续后，另一边的界面不一定显示新增的几轮，但 agent 续聊时读的是完整会话。
 - **Orca 用它自己的登录。** 在 Orca 里续聊前，要在那台机器上登录相应的 agent。

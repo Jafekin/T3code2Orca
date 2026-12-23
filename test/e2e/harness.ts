@@ -8,9 +8,11 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -30,6 +32,7 @@ import { T3Api } from "../../src/t3/api.ts";
 import { T3Connection } from "../../src/t3/connection.ts";
 import { isProcessAlive } from "../../src/util/files.ts";
 import { sleep, stableUuid } from "../../src/util/misc.ts";
+import { realPath } from "../../src/util/paths.ts";
 
 const CLI = new URL("../../src/cli.ts", import.meta.url).pathname;
 const STAND_IN = new URL("stand-in.ts", import.meta.url).pathname;
@@ -86,7 +89,7 @@ export class Harness {
 
   constructor(options: { apart?: boolean } = {}) {
     // Short: the path of Orca's socket inside has to fit in 107 bytes.
-    this.root = mkdtempSync(join(process.env["E2E_TMP"] ?? "/tmp", "t2o-"));
+    this.root = realPath(mkdtempSync(join(process.env["E2E_TMP"] ?? "/tmp", "t2o-")));
     this.home = join(this.root, "home");
     this.t3UserHome = options.apart ? join(this.root, "nas") : this.home;
     this.t3Home = join(this.root, "t3");
@@ -106,7 +109,31 @@ export class Harness {
     mkdirSync(bin);
     symlinkSync(process.execPath, join(bin, "node"));
     symlinkSync(process.env["T3_BIN"]!, join(bin, "t3"));
-    symlinkSync(process.env["ORCA_BIN"]!, join(bin, "orca-ide"));
+    const app = /^(.+?\.app)(?:\/|$)/.exec(realPath(process.env["ORCA_BIN"]!))?.[1];
+    const agents = app && join(app, "Contents/Helpers/Orca Agents.app/Contents/MacOS/Orca Agents");
+    const template = app && join(app, "Contents/Resources/orcad-template");
+    const providerExec = app && join(app, "Contents/MacOS/orca-provider-exec");
+    if (
+      agents &&
+      template &&
+      providerExec &&
+      existsSync(agents) &&
+      existsSync(join(template, "orcad.js")) &&
+      existsSync(providerExec)
+    ) {
+      const orcadDir = join(this.root, "orcad");
+      mkdirSync(join(orcadDir, "bin"), { recursive: true });
+      for (const entry of readdirSync(template)) {
+        if (entry === "orcad.js") copyFileSync(join(template, entry), join(orcadDir, entry));
+        else symlinkSync(join(template, entry), join(orcadDir, entry));
+      }
+      symlinkSync(providerExec, join(orcadDir, "bin", "orca-provider-exec"));
+      const script = `#!/bin/sh\n[ "$1" = serve ] && shift\nexec "${agents}" "${join(orcadDir, "orcad.js")}" "$@"\n`;
+      writeFileSync(join(bin, "orca-ide"), script);
+      chmodSync(join(bin, "orca-ide"), 0o755);
+    } else {
+      symlinkSync(process.env["ORCA_BIN"]!, join(bin, "orca-ide"));
+    }
     writeFileSync(this.launches, "");
     for (const name of ["claude", "codex", "agy"]) {
       const command = [process.execPath, STAND_IN, name, this.launches];
@@ -117,11 +144,13 @@ export class Harness {
     // Both apps look for agents where a login shell does. Debian's /etc/profile resets PATH, which
     // would lead them to the real ones installed on this machine.
     for (const home of [this.home, this.t3UserHome]) {
-      writeFileSync(join(home, ".profile"), `export PATH="${bin}:$PATH"\n`);
+      for (const file of [".profile", ".zprofile", ".zshrc"]) {
+        writeFileSync(join(home, file), `export PATH="${bin}:$PATH"\n`);
+      }
     }
     const env: Record<string, string> = {
       HOME: this.home,
-      PATH: `${bin}:/usr/local/bin:/usr/bin:/bin`,
+      PATH: `${bin}:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`,
       LANG: "C.UTF-8",
       SHELL: "/bin/sh",
       TMPDIR: join(this.root, "tmp"),
@@ -200,9 +229,16 @@ export class Harness {
     }
     await sleep(3_000);
     // Orca's terminal host leaves its server's process group on purpose.
-    const pids = execFileSync("sh", ["-c", `grep -lsz "^HOME=${this.root}/" /proc/[0-9]*/environ || true`])
-      .toString()
-      .match(/\d+/g);
+    const pids =
+      process.platform === "darwin"
+        ? execFileSync("ps", ["eww", "-o", "pid=,command="], { encoding: "utf8" })
+            .split("\n")
+            .filter((line) => line.includes(` HOME=${this.root}/`))
+            .map((line) => line.trim().split(/\s+/)[0]!)
+            .filter(Boolean)
+        : execFileSync("sh", ["-c", `grep -lsz "^HOME=${this.root}/" /proc/[0-9]*/environ || true`])
+            .toString()
+            .match(/\d+/g);
     for (const pid of pids ?? []) {
       if (Number(pid) === process.pid) continue;
       try {
