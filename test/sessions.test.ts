@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,10 +8,12 @@ import { DatabaseSync } from "node:sqlite";
 
 import type { Message } from "../src/model.ts";
 import {
+  antigravityChatBlocker,
   conversationStamp,
   copyConversation,
   findInT3,
   readTranscript,
+  removeCopy,
 } from "../src/sessions/antigravity.ts";
 import {
   alternate,
@@ -187,6 +190,59 @@ test("replaces only a copy nobody has touched", async () => {
   assert.notEqual(newer, mine);
   writeFileSync(join(to, "conversations", `${ID}.db-wal`), "someone is writing");
   await assert.rejects(copy(newer), /has changed since/);
+});
+
+test("leaves out what is neither a file nor a folder", { skip: process.platform === "win32" }, async () => {
+  // A command the agent ran left a named pipe in its scratch folder.
+  const scratch = join(from, "brain", ID, "scratch");
+  mkdirSync(scratch, { recursive: true });
+  execFileSync("mkfifo", [join(scratch, "authfifo")]);
+  writeFileSync(join(scratch, "notes.txt"), "kept");
+  await copy(conversationStamp(to, ID)!);
+  assert.equal(readFileSync(join(to, "brain", ID, "scratch", "notes.txt"), "utf8"), "kept");
+  assert.equal(existsSync(join(to, "brain", ID, "scratch", "authfifo")), false);
+});
+
+test("a copy that was only read is still untouched", async () => {
+  const { copy: made } = await copy(conversationStamp(to, ID)!);
+  // A program reading it, Orca listing it say, leaves SQLite's empty log behind while it is open.
+  const reader = new DatabaseSync(join(to, "conversations", `${ID}.db`));
+  assert.equal(reader.prepare("SELECT count(*) AS n FROM steps").get()!["n"], 3);
+  assert.equal(readFileSync(join(to, "conversations", `${ID}.db-wal`)).length, 0);
+  assert.equal(conversationStamp(to, ID), made);
+  reader.close();
+});
+
+test("removes a copy only while it is just what was written", async () => {
+  const { copy: made } = await copy(conversationStamp(to, ID)!);
+  writeFileSync(join(to, "conversations", `${ID}.db-wal`), "someone is writing");
+  assert.equal(removeCopy(ID, made, to), false);
+  assert.equal(existsSync(join(to, "conversations", `${ID}.db`)), true);
+  const { copy: again } = await copy(conversationStamp(to, ID)!);
+  assert.equal(removeCopy(ID, again, to), true);
+  assert.equal(existsSync(join(to, "conversations", `${ID}.db`)), false);
+  assert.equal(existsSync(join(to, "brain", ID)), false);
+  const summaries = new DatabaseSync(join(to, "conversation_summaries.db"));
+  const count = "SELECT count(*) AS n FROM conversation_summaries WHERE conversation_id = ?";
+  assert.equal(summaries.prepare(count).get(ID)!["n"], 0);
+  summaries.close();
+  assert.equal(removeCopy(ID, again, to), false, "gone already");
+});
+
+test("tells why Orca will refuse Antigravity chats", () => {
+  const home = join(root, "agy-settings");
+  mkdirSync(home);
+  assert.equal(antigravityChatBlocker(home), null);
+  const settings = join(home, "settings.json");
+  writeFileSync(settings, '\uFEFF{ "trustedWorkspaces": ["/x"] }');
+  assert.equal(antigravityChatBlocker(home), null);
+  // Two objects in one file, as another tool appended its own.
+  writeFileSync(settings, '{ "trustedWorkspaces": ["/x"] },\n{ "modelProvider": "gemini" }\n');
+  assert.match(antigravityChatBlocker(home)!, /settings\.json is not valid JSON/);
+  writeFileSync(settings, '{ "modelProvider": "gemini" }');
+  assert.match(antigravityChatBlocker(home)!, /settings\.json sets "modelProvider"/);
+  writeFileSync(settings, '{ "modelProvider": "" }');
+  assert.equal(antigravityChatBlocker(home), null);
 });
 
 test("reads the words of an Antigravity transcript", () => {

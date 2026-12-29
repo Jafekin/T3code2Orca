@@ -15,6 +15,29 @@ export interface Message {
   at: string;
 }
 
+export interface HarnessSwitch {
+  fromAgent: string;
+  toAgent: string;
+  toModel?: string;
+}
+
+/** One visible run, not one entry per provider. Returning to an earlier session is significant. */
+export interface HarnessRun {
+  id: string;
+  ordinal: number;
+  driver: string;
+  instanceId: string;
+  model: string | null;
+  effort: string | null;
+  /** Index into conversations, or null when the provider never reported a native id. */
+  session: number | null;
+  status: string;
+  startedAt?: string;
+  completedAt?: string;
+  /** A fork can retain a run after its original thread has been removed. */
+  inherited?: boolean;
+}
+
 export interface T3Project {
   id: string;
   title: string;
@@ -26,6 +49,32 @@ export interface T3Project {
   scratch: boolean;
 }
 
+/** A context-only side chat has a parent, even if there was no stable run to fork. */
+export interface ThreadFork {
+  parentThreadId: string;
+  /** A display hint when the parent was still in use and could not be adopted. */
+  parentTitle?: string;
+  rootThreadId?: string;
+  sideChat: boolean;
+  sideChatContextThreadId?: string;
+  sourceRunId: string | null;
+  sourceOrdinal?: number;
+}
+
+/** Kept independently of the current harness. A chat can switch agents after migration. */
+export interface LinkedFork extends ThreadFork {
+  chatId: string;
+  workspaceId: string;
+  parentChatId?: string;
+  parentWorkspaceId?: string;
+  /** The actual Orca item on the parent and its 1-based visible message position. */
+  sourceItemId?: string;
+  sourceMessage?: number;
+  /** The child divider follows inherited history. Side chats normally start at zero. */
+  inheritedMessages: number;
+  childBoundary: { kind: "start" } | { kind: "item"; itemId: string };
+}
+
 export interface T3Thread {
   id: string;
   projectId: string;
@@ -34,6 +83,8 @@ export interface T3Thread {
   branch: string | null;
   driver: string;
   model: string | null;
+  effort?: string | null;
+  runs?: HarnessRun[];
   archived: boolean;
   settled: boolean;
   pinned: boolean;
@@ -44,11 +95,19 @@ export interface T3Thread {
   busy: boolean;
   /** Started by another thread's agent. */
   subagent: boolean;
+  fork?: ThreadFork;
   /** It shows no messages. Its agent can still have a conversation for it. */
   empty: boolean;
   pullRequest: PullRequest | null;
   /** The agent CLI's own id for this conversation. */
   nativeId: string | null;
+  /**
+   * Its turns ran in more than one agent session, because it switched agents for one. The current
+   * session then has only a summary of the others, where T3 Code shows every turn.
+   */
+  mixed: boolean;
+  /** Every agent session its turns ran in, the current one included. */
+  conversations: { driver: string; nativeId: string }[];
 }
 
 export interface T3Side {
@@ -91,6 +150,16 @@ export interface OrcaSession {
   cwd: string | null;
   branch: string | null;
   model: string | null;
+  effort?: string | null;
+  /** The Orca journal contains more than the current provider's session. */
+  switches?: HarnessSwitch[];
+  /** Other native records Orca associates with this chat, not separate conversations. */
+  aliases?: string[];
+  /** A journal that could not be read safely must not fall back to a partial native file. */
+  historyUnavailable?: boolean;
+  workspaceId?: string;
+  /** A revision of the entire journal, including messages from previous agents. */
+  journalRevision?: string;
   /** When it was last used. */
   updatedAt: string;
   /** The agent's own file for it. */
@@ -109,7 +178,9 @@ export interface OrcaSession {
  * Changes when the conversation goes on. Its time and its file change for less: Orca writes a new
  * name into them.
  */
-export const revisionOf = (session: OrcaSession): string => String(session.messageCount);
+export const revisionOf = (session: OrcaSession): string =>
+  session.switches?.length && session.journalRevision
+    ? session.journalRevision : String(session.messageCount);
 
 export interface OrcaSide {
   label: string;
@@ -124,9 +195,10 @@ export interface OrcaSide {
  * How the two copies of a conversation relate:
  * - shared: both apps open the same agent session file
  * - copy: a byte copy of the agent's files, because T3 Code keeps its own privately
+ * - relocated: a new provider id and cwd for a session bound to a former folder
  * - text: the messages only, in a new session or thread
  */
-export type LinkKind = "shared" | "copy" | "text";
+export type LinkKind = "shared" | "copy" | "relocated" | "text";
 
 export interface ProjectLink {
   t3: string;
@@ -150,12 +222,31 @@ export interface ThreadLink {
   orcaSeen: string;
   /** The session file this tool wrote for Orca. */
   file?: string;
+  /** Original provider transcript, used only to refresh a relocated copy. */
+  sourceFile?: string;
   /** What it wrote for Orca, as a stamp: only a copy that still is just that is ever replaced. */
   written?: string;
   /** Times a text copy in T3 Code was replaced by a newer one. */
   revision?: number;
   /** Orca had a chat for it once, so a chat the user closed is not opened again. */
   opened?: boolean;
+  /** Unlike a provider id this stays with the chat when Orca changes harness. */
+  chatId?: string;
+  fork?: LinkedFork;
+  /** Native ids previously associated with the chat, qualified by agent. */
+  aliases?: string[];
+  /** Only chats created by this tool can be given a native history. */
+  history?: {
+    chatId: string;
+    /** T3's original provider key, also when the Orca copy has its own id. */
+    source?: string | null;
+    /** Empty until the first verified write. */
+    seen: string;
+    /** An offline write must still find exactly this initial or previously written journal. */
+    cursor: { epoch: string; sequence: number };
+  };
+  /** Version of the text rendering. Old, untouched copies can be upgraded in place. */
+  textVersion?: number;
 }
 
 export interface Links {

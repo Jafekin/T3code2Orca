@@ -1,0 +1,482 @@
+// Opt-in, offline only. Use the writer shipped with Orca, on a private staging copy. The
+// runtime and the writer must never own the profile at the same time.
+import { createHash, randomUUID } from "node:crypto";
+import { once } from "node:events";
+import {
+  chmodSync, constants, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync,
+  readFileSync, readdirSync, renameSync, rmSync, writeFileSync,
+} from "node:fs";
+import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { isDeepStrictEqual } from "node:util";
+import { Worker } from "node:worker_threads";
+import * as zlib from "node:zlib";
+
+import { conversationKey } from "../agents.ts";
+import { nativeFork } from "../forks.ts";
+import type { LinkedFork, T3Thread, ThreadLink } from "../model.ts";
+import { rotateCopiedLogs } from "../sessions/antigravity-log.ts";
+import { recordedOutputs } from "../sessions/codex.ts";
+import type { T3Api } from "../t3/api.ts";
+import { fileStamp, isProcessAlive, readJson } from "../util/files.ts";
+import { errorMessage, sha256, UserError } from "../util/misc.ts";
+import { antigravityHome, realPath, samePath } from "../util/paths.ts";
+import { stageRefresh, type Refresh } from "./refresh.ts";
+import { forkBoundary, journalItems, turnIdOf, withImportedTools, type JournalItem, type KeepOutput } from "./timeline.ts";
+
+const DATABASE = "agent-session-domain.db";
+const BUNDLE = "/Applications/Orca.app/Contents/Resources/orcad-template";
+const WRITER = join(BUNDLE, "journal-sql-worker-entry.js");
+// This private command format is version specific. Never run an arbitrary worker from user data.
+const WRITER_SHA256 = "d066adc73811e3566b9b440201a02b7d0185b35e4119ca9282be41786bb142ac";
+
+export function requireNativeWriter(): void {
+  if (typeof zlib.zstdDecompressSync !== "function") {
+    throw new UserError("Native history needs Node.js with Zstandard support (22.15+, 23.8+ or 24+).");
+  }
+  if (process.platform !== "darwin" || !existsSync(WRITER) ||
+      createHash("sha256").update(readFileSync(WRITER)).digest("hex") !== WRITER_SHA256) {
+    throw new UserError(
+      "This Orca journal writer has not been verified (expected Orca 1.4.304 on macOS).",
+      "Run without --native-history for a portable migration.",
+    );
+  }
+}
+
+export function profileActive(dir: string): boolean {
+  const runtime = readJson<{ pid: number }>(join(dir, "orca-runtime.json"));
+  const participants = join(dir, ".profile-state-access", "participants");
+  return (!!runtime && isProcessAlive(runtime.pid)) || existsSync(join(dir, "orcad.lock")) ||
+    (existsSync(participants) && readdirSync(participants).length > 0);
+}
+
+export function requireStopped(dir: string, startingRuntime = false): void {
+  if (profileActive(dir)) {
+    throw new UserError("Orca is using this profile. Quit Orca before running --native-history.");
+  }
+  // A previous read-only connection can leave an empty WAL and a non-empty shared index.
+  // Only Orca itself is allowed to open and recover that profile, never the offline writer.
+  for (const suffix of startingRuntime ? ["-wal", "-journal"] : ["-wal", "-shm", "-journal"]) {
+    const path = join(dir, DATABASE + suffix);
+    if (existsSync(path) && lstatSync(path).size > 0) {
+      throw new UserError("The Orca journal is still open. Open and quit Orca cleanly first.");
+    }
+  }
+}
+
+export interface HistoryJob {
+  thread: T3Thread;
+  link: ThreadLink;
+  parent?: ThreadLink;
+  refreshPath?: string;
+}
+
+/** The shell is ordered by activity. A child may precede its parent and grandparent. */
+function parentsFirst(jobs: HistoryJob[]): HistoryJob[] {
+  const pending = new Map(jobs.map((job) => [job.thread.id, job]));
+  const visiting = new Set<string>();
+  const ordered: HistoryJob[] = [];
+  const visit = (id: string) => {
+    const job = pending.get(id);
+    if (!job) return;
+    if (visiting.has(id)) throw new Error("Cyclic T3 Code fork chain. Nothing was installed.");
+    visiting.add(id);
+    if (job.thread.fork) visit(job.thread.fork.parentThreadId);
+    visiting.delete(id);
+    pending.delete(id);
+    ordered.push(job);
+  };
+  for (const job of jobs) visit(job.thread.id);
+  return ordered;
+}
+
+interface Target {
+  sessionId: string;
+  workspaceId: string;
+  epoch: string;
+  fence: number;
+  providerHandle: object;
+}
+
+function read<T>(path: string, fn: (db: DatabaseSync) => T): T {
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    return fn(db);
+  } finally {
+    db.close();
+  }
+}
+
+/** Check the actual provider, native id, ownership, idle state, revision and submissions. Even
+ * one failed or queued send belongs to the user. A matching title or message count is insufficient. */
+function targetOf(file: string, link: ThreadLink): Target {
+  const history = link.history;
+  if (!history || history.chatId !== link.chatId || link.from !== "t3") {
+    throw new Error("This tool did not create that chat. Kept its history.");
+  }
+  const row = read(file, (db) => db.prepare(`
+    SELECT j.workspace_id, j.epoch, j.last_sequence, j.context_boundary, j.highest_fence,
+           json_extract(a.record_json, '$.provider') AS agent,
+           json_extract(a.record_json, '$.forkedFrom') AS fork,
+           json_extract(a.record_json, '$.accountHome.path') AS account_home,
+           json_extract(a.record_json, '$.lease.runtimeFence') AS fence,
+           json_extract(a.record_json, '$.providerHandleChain[0].handle') AS handle
+      FROM journal_chat_state j JOIN agent_session_records a USING(session_id)
+     WHERE j.session_id = ? AND json_extract(a.record_json,'$.lease.claimStatus') = 'released'
+       AND json_extract(a.record_json,'$.location.executionHostId') = 'local'
+       AND json_extract(a.record_json,'$.providerSwitchedAtFence') IS NULL
+       AND json_array_length(a.record_json,'$.providerHandleChain') = 1
+       AND json_extract(a.record_json,'$.providerHandleChain[0].origin') = 'adopted'
+       AND NOT EXISTS (SELECT 1 FROM journal_submission_attempts x WHERE x.session_id=j.session_id)
+       AND NOT EXISTS (SELECT 1 FROM journal_queue_cards x WHERE x.session_id=j.session_id)
+       AND NOT EXISTS (SELECT 1 FROM journal_send_receipts x WHERE x.session_id=j.session_id)
+  `).get(history.chatId));
+  const changed = "The chat changed or was used in Orca. Kept its history.";
+  if (!row || !row.epoch || !row.handle || row.agent !== link.agent ||
+      row.fence !== row.highest_fence || row.last_sequence !== history.cursor.sequence) {
+    throw new Error(changed);
+  }
+  const prior = nativeFork(link.fork);
+  if (!isDeepStrictEqual(row.fork ? JSON.parse(String(row.fork)) : undefined, prior)) throw new Error(changed);
+  const epoch = String(row.epoch);
+  const cursorEpoch = Number(row.context_boundary) <= 1 ? epoch :
+    `context-v1:${sha256(JSON.stringify([epoch, row.context_boundary]))}`;
+  if (cursorEpoch !== history.cursor.epoch) throw new Error(changed);
+  if (link.agent === "antigravity" && (typeof row.account_home !== "string" ||
+      !samePath(realPath(row.account_home), realPath(dirname(antigravityHome()))))) {
+    throw new Error("Orca uses a different Antigravity account home. Kept its history.");
+  }
+  const handle = JSON.parse(String(row.handle));
+  const id = handle.threadId ?? handle.sessionId ?? handle.nativeId;
+  if (typeof id !== "string" ||
+      conversationKey(link.agent, id) !== conversationKey(link.agent, link.session)) {
+    throw new Error(changed);
+  }
+  const { provider, ...fields } = handle;
+  const providerHandle = provider
+    ? { ...fields, kind: provider }
+    : { kind: "opaque", agent: link.agent, value: id };
+  return {
+    sessionId: history.chatId, workspaceId: String(row.workspace_id),
+    epoch, fence: Number(row.fence), providerHandle,
+  };
+}
+
+/** Resolve only the direct parent. Use the last visible message of the *recorded* run,
+ * including an unanswered user message. Never fall forward to the latest parent turn. */
+function parentAnchor(
+  file: string, job: HistoryJob, results: Map<string, HistoryResult>,
+): Pick<LinkedFork, "parentChatId" | "parentWorkspaceId" | "sourceItemId" | "sourceMessage"> {
+  const { thread, link, parent } = job;
+  const fork = thread.fork;
+  if (link.fork && (link.fork.chatId !== link.chatId || link.fork.parentThreadId !== fork?.parentThreadId ||
+      link.fork.sideChat !== fork.sideChat || link.fork.sourceRunId !== fork.sourceRunId)) {
+    throw new Error("The original T3 Code fork changed. Kept the previous history.");
+  }
+  if (!fork) return {};
+  const id = parent?.chatId;
+  if (!parent || !id || parent.t3 !== fork.parentThreadId || id === link.chatId ||
+      (parent.history?.chatId !== id && link.fork?.parentChatId !== id) ||
+      (!parent.history?.seen && !results.get(parent.t3)?.count && !link.fork?.parentChatId)) {
+    if (link.fork?.parentChatId) throw new Error("Cannot verify the existing parent. Kept its child intact.");
+    return {};
+  }
+  if (link.fork?.parentChatId && link.fork.parentChatId !== id) throw new Error("The linked parent changed.");
+  return read(file, (db) => {
+    const record = db.prepare(`SELECT j.workspace_id FROM journal_chat_state j
+      JOIN agent_session_records a USING(session_id) WHERE j.session_id=?`).get(id);
+    if (!record) {
+      if (link.fork?.parentChatId) throw new Error("The original parent is missing. Kept its child intact.");
+      return {};
+    }
+    const address = { parentChatId: id, parentWorkspaceId: String(record.workspace_id) };
+    if (!fork.sourceRunId) return address;
+    const row = db.prepare(`
+      SELECT m.item_id, (SELECT count(*) FROM journal_items x
+        WHERE x.session_id=m.session_id AND x.hidden=0 AND x.kind='message'
+          AND x.message_role IN ('user','assistant') AND x.ordinal<=m.ordinal) AS position
+        FROM journal_items t JOIN journal_items m ON m.session_id=t.session_id
+          AND (m.turn_item_id=t.item_id OR m.item_id=json_extract(t.payload_json,'$.body.userItemId'))
+       WHERE t.session_id=? AND t.hidden=0 AND t.kind='turn' AND t.turn_id=?
+         AND m.hidden=0 AND m.kind='message' AND m.message_role IN ('user','assistant')
+       ORDER BY m.ordinal DESC LIMIT 1
+    `).get(id, turnIdOf(fork.sourceRunId));
+    if (!row && link.fork?.sourceItemId) throw new Error("The original fork point is missing.");
+    return row ? { ...address, sourceItemId: String(row.item_id), sourceMessage: Number(row.position) }
+      : address;
+  });
+}
+
+interface Reply {
+  type: string;
+  error?: { message?: string };
+  readOnly?: boolean;
+  commit?: { cursor: { epoch: string; sequence: number } };
+}
+
+async function response(worker: Worker, expected: string): Promise<Reply> {
+  const controller = new AbortController();
+  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(120_000)]);
+  try {
+    const [reply] = await Promise.race([
+      once(worker, "message", { signal }),
+      once(worker, "exit", { signal }).then(() => { throw new Error("Orca's writer exited."); }),
+    ]) as [Reply];
+    if (reply.type !== expected || reply.readOnly) {
+      throw new Error(reply.error?.message ?? "Orca refused to write the staged journal.");
+    }
+    return reply;
+  } finally {
+    controller.abort();
+  }
+}
+
+async function write(worker: Worker, target: Target, items: JournalItem[]) {
+  const { fence, providerHandle, ...address } = target;
+  // Identical operation to Orca adopting a legacy provider transcript. A single transaction
+  // covers the whole chat, including its indexes, context boundary and event stream.
+  const operation = {
+    kind: "epoch-replace", reason: "legacy_import", fence, providerHandle,
+    items: items.map((item) => ({ ...item, ownerFence: fence })),
+  };
+  worker.postMessage({
+    id: randomUUID(), urgent: true,
+    command: { type: "write", command: { target: address, operation, savedAt: items.at(-1)!.observedAt } },
+  });
+  const reply = await response(worker, "committed");
+  if (!reply.commit?.cursor) throw new Error("Orca did not acknowledge the imported history.");
+  return reply.commit.cursor;
+}
+
+async function writeFork(worker: Worker, file: string, fork: LinkedFork): Promise<void> {
+  const forkedFrom = nativeFork(fork);
+  if (!forkedFrom) return;
+  const input = { kind: "fork-boundary", sessionId: fork.chatId, forkedFrom };
+  worker.postMessage({
+    id: randomUUID(), urgent: true,
+    command: { type: "effects", effects: [{ kind: "store", mutation: { input, at: Date.now() } }] },
+  });
+  await response(worker, "effects");
+  const saved = read(file, (db) => db.prepare(
+    "SELECT json_extract(record_json,'$.forkedFrom') AS fork FROM agent_session_records WHERE session_id=?",
+  ).get(fork.chatId));
+  if (!saved?.fork || !isDeepStrictEqual(JSON.parse(String(saved.fork)), forkedFrom)) {
+    throw new Error("Orca did not preserve the fork boundary. Nothing was installed.");
+  }
+}
+
+/** Orca leaves a small marker in the JSON for a Zstandard-compressed tool result or patch.
+ * Verify the actual bytes, including Unicode, rather than trusting the marker's digest. */
+function readItem(payload: string, blob: unknown) {
+  const stored = JSON.parse(payload);
+  const output = stored.body.output ?? stored.body.patch;
+  if (output?.stored) {
+    const bytes = output.stored.jsonBytes;
+    if (!(blob instanceof Uint8Array) || blob[0] !== 1 ||
+        !Number.isSafeInteger(bytes) || bytes < 2 || bytes > 16 * 1024 * 1024) {
+      throw new Error("Unrecognized stored Orca output.");
+    }
+    const full = zlib.zstdDecompressSync(blob.subarray(1), { maxOutputLength: bytes });
+    if (full.length !== bytes) throw new Error("Incomplete stored Orca output.");
+    output.head = JSON.parse(full.toString("utf8"));
+    output.truncated = output.stored.truncated;
+    delete output.stored;
+  }
+  return stored;
+}
+
+function storedItems(db: DatabaseSync, sessionId: string) {
+  return db.prepare(`SELECT payload_json, output_blob FROM journal_items
+    WHERE session_id=? AND hidden=0 ORDER BY ordinal`).iterate(sessionId);
+}
+
+function originalOutputs(file: string, jobs: HistoryJob[]) {
+  const links = jobs.filter(({ link, thread }) => link.agent === "codex" && link.sourceFile &&
+    link.history && !thread.hasRuns && thread.id.startsWith("import:")).map((job) => job.link);
+  const wanted = new Map<string, number>();
+  if (links.length) read(file, (db) => {
+    for (const link of links) {
+      for (const row of storedItems(db, link.history!.chatId)) {
+        const { body } = JSON.parse(String(row.payload_json));
+        const output = body.output ?? body.patch;
+        if (output?.stored?.truncated ?? output?.truncated) wanted.set(output.digest, output.byteLength);
+      }
+    }
+  });
+  return recordedOutputs(links, wanted);
+}
+
+function matches(item: JournalItem, payload: string, blob: unknown): boolean {
+  const stored = readItem(payload, blob);
+  return stored.itemId === `orca:${item.identity.clientMessageId}` &&
+    stored.observedAt === item.observedAt && isDeepStrictEqual(stored.turnScope, item.turnScope) &&
+    isDeepStrictEqual(stored.body, JSON.parse(JSON.stringify(item.body)));
+}
+
+function verify(file: string, target: Target, items: JournalItem[]): void {
+  read(file, (db) => {
+    const rows = storedItems(db, target.sessionId);
+    let index = 0;
+    for (const row of rows) {
+      const item = items[index++];
+      if (!item || !matches(item, String(row.payload_json), row.output_blob)) {
+        throw new Error(`The staged timeline differed at item ${index}. Nothing was installed.`);
+      }
+    }
+    if (index !== items.length) throw new Error("The staged timeline was incomplete. Nothing was installed.");
+  });
+}
+
+export type HistoryResult = { error?: string; count?: number; switches?: number };
+
+const OUTPUT_DIR = "t3code2orca-outputs";
+export const outputFile = (dir: string, digest: string): string => join(dir, OUTPUT_DIR, digest + ".txt");
+
+function publishOutput(dir: string, stage: string, digest: string): void {
+  const root = join(dir, OUTPUT_DIR);
+  mkdirSync(root, { recursive: true, mode: 0o700 });
+  const stat = lstatSync(root);
+  if (!stat.isDirectory() || (stat.mode & 0o077)) throw new Error("Expected a private output folder.");
+  const file = outputFile(dir, digest);
+  if (!existsSync(file)) linkSync(join(stage, digest), file);
+  const info = lstatSync(file);
+  if (!info.isFile() || (info.mode & 0o077) ||
+      createHash("sha256").update(readFileSync(file)).digest("hex") !== digest) {
+    throw new Error("Cannot verify the full tool output. Kept the previous journal.");
+  }
+}
+
+/** All successful replacements are published together. An exception before the final rename
+ * leaves the stopped profile untouched. A copy of the previous generation stays next to it. */
+export async function installHistory(
+  dir: string,
+  jobs: HistoryJob[],
+  t3: Pick<T3Api, "transcript" | "assertUnchanged"> & { connection?: { baseDir: string | null } },
+  signal: AbortSignal,
+): Promise<Map<string, HistoryResult>> {
+  requireNativeWriter();
+  requireStopped(dir);
+  const original = join(dir, DATABASE);
+  const before = fileStamp(original);
+  if (!before || !lstatSync(original).isFile()) throw new Error("Missing Orca session database.");
+  const stage = mkdtempSync(join(dir, ".t3code2orca-"));
+  const file = join(stage, DATABASE);
+  const results = new Map<string, HistoryResult>();
+  const outputs = new Set<string>();
+  const changes: {
+    link: ThreadLink; seen: string; cursor: { epoch: string; sequence: number }; refresh?: Refresh; fork?: LinkedFork;
+  }[] = [];
+  let worker: Worker | undefined;
+  try {
+    copyFileSync(original, file, constants.COPYFILE_FICLONE);
+    chmodSync(file, 0o600);
+    const originals = originalOutputs(file, jobs);
+    worker = new Worker(WRITER, {
+      workerData: { filename: file, stateDirectory: stage, initialized: true },
+    });
+    await response(worker, "ready");
+    for (const job of parentsFirst(jobs)) {
+      const { link, thread, refreshPath } = job;
+      signal.throwIfAborted();
+      let target: Target;
+      let items: JournalItem[];
+      let refresh: Refresh | undefined;
+      let fork: LinkedFork | undefined;
+      const pending = new Set<string>();
+      try {
+        if (thread.busy || thread.id !== link.t3) throw new Error("Invalid or busy T3 Code thread.");
+        if (link.agent === "antigravity" && (!t3.connection?.baseDir || link.kind !== "copy" ||
+            !link.written || link.session !== thread.nativeId)) {
+          throw new Error("Only a verified local Antigravity copy can receive native history.");
+        }
+        target = targetOf(file, link);
+        const keep: KeepOutput = (digest, text) => {
+          const temp = join(stage, digest);
+          if (!existsSync(temp)) writeFileSync(temp, text, { mode: 0o600, flag: "wx" });
+          pending.add(digest);
+          return outputFile(dir, digest);
+        };
+        const rows = await t3.transcript(thread.id);
+        const anchor = parentAnchor(file, job, results);
+        items = journalItems(thread, rows, keep, anchor.sourceMessage);
+        // Without a historical turn boundary, agy interprets the next external prompt as a
+        // rewind of the entire imported conversation. Do not invent a completion time.
+        if (link.agent === "antigravity" && !items.some((i) => i.body.kind === "turn")) {
+          throw new Error("No completed Antigravity turn boundary. Kept the provider's history.");
+        }
+        if (thread.id.startsWith("import:") && !thread.hasRuns && !thread.runs?.length) {
+          const original = read(file, (db) => Array.from(storedItems(db, target.sessionId),
+            (row) => readItem(String(row.payload_json), row.output_blob)));
+          items = withImportedTools(thread.id, items, original, originals, keep);
+        }
+        if (thread.fork) {
+          fork = { ...thread.fork, chatId: target.sessionId, workspaceId: target.workspaceId,
+            ...anchor, ...forkBoundary(thread.id, items) };
+        }
+        if (refreshPath) {
+          refresh = await stageRefresh(stage, thread, link, refreshPath, rows, t3.connection?.baseDir);
+        }
+      } catch (error) {
+        results.set(thread.id, { error: errorMessage(error) });
+        continue;
+      }
+      const cursor = await write(worker, target, items);
+      if (fork) await writeFork(worker, file, fork);
+      verify(file, target, items);
+      for (const digest of pending) outputs.add(digest);
+      changes.push({ link, seen: thread.updatedAt, cursor, refresh, fork });
+      const switches = items.filter(({ body }) => body.kind === "status" && body.harnessSwitch).length;
+      results.set(thread.id, { count: items.length, switches });
+    }
+    worker.postMessage({ id: randomUUID(), urgent: true, command: { type: "close" } });
+    await response(worker, "done");
+    if (!changes.length) return results;
+    const valid = read(file, (db) => db.prepare("PRAGMA quick_check(1)").get()?.["quick_check"] === "ok");
+    if (!valid || (existsSync(file + "-wal") && lstatSync(file + "-wal").size)) {
+      throw new Error("The staged Orca database failed its integrity check.");
+    }
+    signal.throwIfAborted();
+    await t3.assertUnchanged(changes.map(({ link, seen }) => ({ id: link.t3, updatedAt: seen })));
+    signal.throwIfAborted();
+    requireStopped(dir);
+    if (before !== fileStamp(original)) throw new Error("Orca changed during the import. Retry it.");
+    const backup = join(dir, "t3code2orca-backup");
+    mkdirSync(backup, { recursive: true, mode: 0o700 });
+    if (!lstatSync(backup).isDirectory()) throw new Error("Invalid Orca backup folder.");
+    const old = join(stage, "previous.db");
+    copyFileSync(original, old, constants.COPYFILE_FICLONE);
+    chmodSync(old, 0o600);
+    renameSync(old, join(backup, DATABASE));
+    for (const digest of outputs) publishOutput(dir, stage, digest);
+    const undo: (() => void)[] = [];
+    try {
+      signal.throwIfAborted();
+      requireStopped(dir);
+      for (const { link, refresh } of changes) {
+        if (refresh) refresh.publish(backup, undo);
+        else if (link.agent === "antigravity") undo.push(rotateCopiedLogs(link, t3.connection!.baseDir!));
+      }
+      signal.throwIfAborted();
+      requireStopped(dir);
+      if (before !== fileStamp(original)) throw new Error("Orca changed during the import. Retry it.");
+      renameSync(file, original);
+    } catch (error) {
+      const errors: unknown[] = [];
+      for (const restore of undo.reverse()) {
+        try { restore(); } catch (failure) { errors.push(failure); }
+      }
+      if (errors.length) throw new AggregateError([error, ...errors],
+        "A provider changed during rollback. Check t3code2orca-backup and the imported transcripts.");
+      throw error;
+    }
+    for (const { link, seen, cursor, refresh, fork } of changes) {
+      Object.assign(link.history!, { seen, cursor });
+      if (fork) link.fork = fork;
+      if (refresh) Object.assign(link, { written: refresh.written, t3Seen: refresh.t3Seen, orcaSeen: "" });
+    }
+    return results;
+  } finally {
+    await worker?.terminate();
+    rmSync(stage, { force: true, recursive: true });
+  }
+}

@@ -5,9 +5,13 @@ import { parseArgs } from "node:util";
 
 import type { PortableAgent } from "./agents.ts";
 import { applyPlan, firstImportId } from "./apply.ts";
-import type { OrcaSide } from "./model.ts";
+import { auditLinks } from "./audit.ts";
+import type { Links, OrcaSide } from "./model.ts";
 import { OrcaApi } from "./orca/api.ts";
 import { OrcaConnection } from "./orca/connection.ts";
+import { ManagedOrca } from "./orca/managed.ts";
+import { installHistory, profileActive, requireNativeWriter } from "./orca/native.ts";
+import { sideChats } from "./orca/side.ts";
 import { parseMap, PathMap } from "./pathmap.ts";
 import { makePlan, type Direction, type FileFacts, type Plan, type PlanOptions } from "./plan.ts";
 import {
@@ -21,24 +25,26 @@ import {
   yellow,
   type Description,
 } from "./report.ts";
-import { conversationStamp, findInT3 } from "./sessions/antigravity.ts";
+import { antigravityChatBlocker, conversationStamp, findInT3 } from "./sessions/antigravity.ts";
 import { messagesStamp, textSessionId } from "./sessions/text.ts";
-import { State } from "./state.ts";
+import { installationLinks, State } from "./state.ts";
 import { T3Api } from "./t3/api.ts";
 import { T3Connection } from "./t3/connection.ts";
-import { acquireLock, isDirectory } from "./util/files.ts";
+import { acquireLock, fileStamp, isDirectory } from "./util/files.ts";
 import { errorMessage, parseSince, plural, sleep, UserError } from "./util/misc.ts";
-import { antigravityHome, expandHome, realPath, toolHome } from "./util/paths.ts";
+import { antigravityHome, expandHome, orcaDataDirs, realPath, toolHome } from "./util/paths.ts";
 
 const HELP = `t3code2orca — move and sync projects and agent conversations between T3 Code and Orca
 
 Usage
   t3code2orca status                Show both apps and what is linked
+  t3code2orca side [key]            List side chats, or open a parent and side chat side by side
+  t3code2orca side --arrange        Move already open side chats to the right of their parents
   t3code2orca to-orca [options]     Migrate T3 Code → Orca
   t3code2orca to-t3 [options]       Migrate Orca → T3 Code
   t3code2orca sync [options]        Carry changes both ways; --watch keeps doing so
 
-Both apps must be running. Each run shows its plan and asks before it changes anything.
+Run both apps. Quit Orca to apply --native-history. A dry run also works with Orca open.
 
 What to include
   -p, --project <name|folder>   Only this project. Repeat for more.
@@ -49,6 +55,8 @@ What to include
                                 in Orca's Session History (default: active)
 
 How to copy
+      --native-history          to-orca only (macOS 1.4.304). Restore
+                                native turns, harness switches, forks and side chats offline
       --text-only               Copy the messages, never share the agent's own session
       --text-agent <claude|codex>  Continues conversations whose own agent cannot
       --prefer <t3|orca|skip>   Whose title wins when both sides changed it
@@ -59,8 +67,8 @@ Running
   -y, --yes                     Apply without asking
       --watch                   With sync: repeat until stopped
       --interval <60s>          Time between two rounds of --watch
-      --verbose                 List every change
-      --json                    Print the plan and its result as JSON
+      --verbose                 List every change. With status, compare linked native histories
+      --json                    Print the status or migration plan and result as JSON
 
 Finding the apps
       --t3-home <folder>        T3 Code data folder (default: ~/.t3)
@@ -86,6 +94,8 @@ function readArguments(args: string[]) {
       archived: { type: "boolean", default: false },
       open: { type: "string", default: "active" },
       "text-only": { type: "boolean", default: false },
+      "native-history": { type: "boolean", default: false },
+      arrange: { type: "boolean", default: false },
       "text-agent": { type: "string" },
       prefer: { type: "string" },
       "dry-run": { type: "boolean", short: "n", default: false },
@@ -127,13 +137,25 @@ export async function main(args: string[]): Promise<number> {
       console.log(HELP);
       return 0;
     }
+    if (command === "side") {
+      if (rest.length > 1 || (rest.length && flags.arrange) || flags.watch || flags["native-history"] ||
+          flags["text-only"] || flags.project.length || flags.since || flags["t3-url"] || flags["t3-home"] ||
+          flags["t3-code"] || flags.map.length || flags.archived || flags.open !== "active") {
+        throw new UserError("Use side [key] or side --arrange, with --dry-run, --json or --orca-home.");
+      }
+      return await showSides(flags, rest[0]);
+    }
+    if (flags.arrange) throw new UserError("--arrange works with side only.");
     if (rest.length > 0) throw new UserError(`Unexpected argument "${rest[0]}".`);
+    if (flags["native-history"] && (command !== "to-orca" || flags["text-only"])) {
+      throw new UserError("--native-history is for to-orca only and cannot be combined with --text-only.");
+    }
     if (command === "status") return await showStatus(flags);
     const directions = COMMANDS[command];
     if (!directions) {
       throw new UserError(
         `Unknown command "${command}".`,
-        "Use status, to-orca, to-t3 or sync. See t3code2orca --help.",
+        "Use status, side, to-orca, to-t3 or sync. See t3code2orca --help.",
       );
     }
     if (flags.watch && command !== "sync") throw new UserError("--watch works with sync only.");
@@ -147,6 +169,35 @@ export async function main(args: string[]): Promise<number> {
     console.error(red(error.message));
     if (error.hint) console.error(error.hint);
     return 1;
+  }
+}
+
+async function showSides(flags: Flags, key?: string): Promise<number> {
+  const release = (key || flags.arrange) && !flags["dry-run"] ? acquireLock(toolHome()) : () => {};
+  try {
+    const c = await OrcaConnection.open(flags["orca-home"]);
+    try {
+      const result = await sideChats(c, installationLinks(toolHome(), c.installationId), {
+        key, arrange: flags.arrange, dryRun: flags["dry-run"],
+      });
+      if (flags.json) console.log(JSON.stringify(result));
+      else {
+        for (const row of result.chats) {
+          const point = row.turn ? `turn ${row.turn}` : row.anchor === "run" ? "run" : "thread only";
+          const at = row.sourceMessage ? `, message ${row.sourceMessage}` : "";
+          console.log(`${row.key}  ${JSON.stringify(row.parentTitle ?? row.parent)} → ${JSON.stringify(row.title)}` +
+            `  (${point}${at}, ${row.layout}${row.action ? ", " + row.action : ""})`);
+          if (row.error) console.error(red(row.error));
+        }
+        if (!result.chats.length) console.log("No migrated side chats. Import them with to-orca --native-history.");
+        else if (!key) console.log("Open a pair with t3code2orca side <key>.");
+      }
+      return result.failed ? 1 : 0;
+    } finally {
+      await c.close();
+    }
+  } finally {
+    release();
   }
 }
 
@@ -196,7 +247,7 @@ class Apps {
         natives: flags.archived || directions.has("orca-to-t3") ? "all" : "current",
         cache: this.state.native,
       }),
-      this.orca.read(),
+      this.orca.read({ histories: directions.has("orca-to-t3") || flags["native-history"] }),
     ]);
     const rules = flags.map.map(parseMap);
     const map = new PathMap(rules, t3.local).withClones(t3.projects, orca.repos);
@@ -208,6 +259,8 @@ class Apps {
   private facts(): FileFacts {
     const { baseDir, environmentId } = this.t3.connection;
     const { installationId } = this.orca.connection;
+    // Read once a plan: every Antigravity thread asks.
+    let antigravity: { blocker: string | null } | undefined;
     return {
       canonical: realPath,
       folder: (path) => ({ exists: isDirectory(path), git: existsSync(join(path, ".git")) }),
@@ -220,12 +273,16 @@ class Apps {
           link.kind === "copy"
             ? conversationStamp(antigravityHome(), link.session)
             : link.file
-              ? messagesStamp(link.file)
+              ? link.kind === "relocated" ? fileStamp(link.file) : messagesStamp(link.file)
               : null;
         return now !== null && now === link.written;
       },
       textId: (threadId) => textSessionId(environmentId, threadId),
       importedId: (session) => firstImportId(installationId, session),
+      chatBlocker: (agent) =>
+        agent === "antigravity"
+          ? (antigravity ??= { blocker: antigravityChatBlocker() }).blocker
+          : null,
     };
   }
 
@@ -257,6 +314,7 @@ function readOptions(
     archived: flags.archived,
     prefer: choice("prefer", flags.prefer ?? source, ["t3", "orca", "skip"] as const),
     textOnly: flags["text-only"],
+    nativeHistory: flags["native-history"],
     textAgent,
     now,
   };
@@ -329,6 +387,20 @@ interface Round {
   declined: boolean;
 }
 
+async function arrangeNewSides(dir: string, links: Links, only: Set<string>, signal: AbortSignal) {
+  const runtime = await ManagedOrca.start(dir, false, signal);
+  try {
+    const connection = await OrcaConnection.open(runtime.dir);
+    try {
+      return await sideChats(connection, [links], { arrange: true, only });
+    } finally {
+      await connection.close();
+    }
+  } finally {
+    await runtime.close();
+  }
+}
+
 /** Compares, shows the plan, asks and applies. A round of --watch, with `kept`, only applies. */
 async function runOnce(
   flags: Flags,
@@ -337,7 +409,16 @@ async function runOnce(
   kept?: Kept,
 ): Promise<Round> {
   const talks = !kept && !flags.json;
-  const apps = await Apps.open(flags, kept?.t3);
+  // Pin an online preview to the exact profile an offline apply would target, even when
+  // another Orca server is also available. Only the offline path can acquire a writer.
+  const profile = flags["native-history"] ? orcaDataDirs(flags["orca-home"])[0]! : undefined;
+  const online = profile !== undefined && flags["dry-run"] && profileActive(profile);
+  if (online) requireNativeWriter();
+  const managed = profile !== undefined && !online
+    ? await ManagedOrca.start(profile, flags["dry-run"], signal)
+    : undefined;
+  const apps = await Apps.open({ ...flags, "orca-home": managed?.dir ?? profile ?? flags["orca-home"] }, kept?.t3)
+    .catch(async (error: unknown) => { await managed?.close(); throw error; });
   if (kept) kept.t3 = apps.t3.connection;
   try {
     const { plan, map } = await apps.plan(flags, directions);
@@ -353,9 +434,12 @@ async function runOnce(
     const known = kept?.failures ?? new Set();
     const failures = new Set<string>();
     let failed = 0;
+    let layout: Awaited<ReturnType<typeof sideChats>> | undefined;
+    let layoutError: string | undefined;
     if (talks && empty) console.log(green("Nothing to do."));
     if (talks && dryRun && !empty) console.log("Dry run: nothing was changed.");
     if (applies) {
+      const existing = new Set(apps.state.links.threads.filter((l) => l.fork?.parentChatId).map((l) => l.t3));
       const outcome = await applyPlan(plan, {
         t3: apps.t3,
         orca: apps.orca,
@@ -363,6 +447,11 @@ async function runOnce(
         map,
         signal,
         save: () => apps.state.save(),
+        writeHistory: managed ? async (jobs) => {
+          await apps.orca.connection.close();
+          await managed.close();
+          return installHistory(managed.dir, jobs, apps.t3, signal);
+        } : undefined,
         onStep: (step, error, notes) => {
           const description = describeStep(step);
           const line = `${description.group}  ${formatStep(description)}`;
@@ -376,15 +465,41 @@ async function runOnce(
       if (kept) kept.failures = failures;
       apps.state.save();
       if (talks && !empty) printSummary(plan.steps.length, outcome.applied);
+      // Only a newly verified relationship gets an initial layout. Later syncs honour
+      // tab moves and closures, even if the source thread has received more messages.
+      const only = new Set(apps.state.links.threads.flatMap((l) =>
+        l.fork?.sideChat && l.fork.parentChatId && !existing.has(l.t3) ? [l.fork.chatId] : []));
+      if (managed && only.size && flags.open !== "none" && !signal.aborted) {
+        try {
+          layout = await arrangeNewSides(managed.dir, apps.state.links, only, signal);
+          failed += layout.failed;
+          if (talks) {
+            const moved = layout.chats.filter((r) => r.action === "moved").length;
+            console.log(`Placed ${plural(moved, "side chat")} on the right.`);
+            for (const row of layout.chats) if (row.error) console.error(red(`${row.key}  ${row.error}`));
+          }
+        } catch (error) {
+          failed++;
+          layoutError = errorMessage(error);
+          if (talks) console.error(red(layoutError));
+        }
+        if (talks && (layoutError || layout?.failed)) {
+          console.error(yellow("Retry side chat placement with t3code2orca side --arrange."));
+        }
+      }
     }
     if (flags.json && (!kept || results.length > 0)) {
       const skipped = Object.fromEntries(plan.skipped);
       const planned = plan.steps.map(describeStep);
-      console.log(JSON.stringify({ applied: applies, planned, skipped, results, failed }));
+      console.log(JSON.stringify({ applied: applies, planned, skipped, results, failed, layout, layoutError }));
     }
     return { failed, declined: !applies };
   } finally {
-    await apps.close(kept !== undefined);
+    try {
+      await apps.close(kept !== undefined);
+    } finally {
+      await managed?.close();
+    }
   }
 }
 
@@ -438,11 +553,12 @@ async function showStatus(flags: Flags): Promise<number> {
   const apps = await Apps.open(flags);
   try {
     const [t3, orca] = await Promise.all([
-      apps.t3.read({ natives: "none", cache: {} }),
+      apps.t3.read({ natives: flags.verbose ? "all" : "none", cache: {} }),
       apps.orca.read(),
     ]);
     const threads = t3.threads.filter((thread) => !thread.subagent);
     const { links } = apps.state;
+    const audit = flags.verbose ? await auditLinks(links, t3, orca, apps.t3, apps.orca) : undefined;
     const summary = {
       t3: { label: t3.label, projects: t3.projects.length, threads: threads.length },
       orca: {
@@ -452,6 +568,7 @@ async function showStatus(flags: Flags): Promise<number> {
         chats: orca.sessions.filter((entry) => entry.open).length,
       },
       linked: { projects: links.projects.length, conversations: links.threads.length },
+      audit,
     };
     if (flags.json) {
       console.log(JSON.stringify(summary));
@@ -464,6 +581,19 @@ async function showStatus(flags: Flags): Promise<number> {
   Orca     ${plural(projects, "project")}, ${plural(sessions, "saved conversation")}, ${plural(chats, "open chat")}
   Linked   ${plural(links.projects.length, "project")}, ${plural(links.threads.length, "conversation")}
 `);
+    if (audit) {
+      console.log(`  Native   ${audit.matched}/${audit.native} matched, ${plural(audit.messages, "message")}`);
+      if (audit.orcaOnly) console.log(`  Retained ${audit.orcaOnly} in Orca without a current T3 source`);
+      console.log(`  Harness  ${audit.multiHarness} multi-harness chats, ${audit.switches} switches, ` +
+        `${audit.sameHarnessChanges} changes within a harness`);
+      console.log(`  Forks    ${audit.sideChats} side chats, ${audit.forks} other forks, ` +
+        `${audit.linkedParents} linked parents, ${audit.anchored} verified parent messages`);
+      for (const row of audit.details) {
+        if (row.state === "matched" || row.state === "not-inspected") continue;
+        const reason = "differences" in row ? row.differences.join(", ") : row.state;
+        console.log(`  ${row.project ?? "?"}  ${JSON.stringify(row.title)}  (${reason})`);
+      }
+    }
     return 0;
   } finally {
     await apps.close();

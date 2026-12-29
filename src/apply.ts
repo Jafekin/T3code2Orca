@@ -1,4 +1,4 @@
-import { isPortableAgent, t3DriverOf } from "./agents.ts";
+import { conversationKey, isPortableAgent, orcaAgentOf, t3DriverOf } from "./agents.ts";
 import {
   revisionOf,
   type Links,
@@ -7,17 +7,21 @@ import {
   type T3Thread,
   type ThreadLink,
 } from "./model.ts";
-import type { OrcaApi } from "./orca/api.ts";
+import { ChatRefused, type OrcaApi } from "./orca/api.ts";
+import type { HistoryJob, HistoryResult } from "./orca/native.ts";
 import type { PathMap } from "./pathmap.ts";
 import { githubNumber, type Plan, type Step } from "./plan.ts";
-import { copyConversation, findInT3 } from "./sessions/antigravity.ts";
+import { copyConversation, findInT3, removeCopy } from "./sessions/antigravity.ts";
+import { relocateSession } from "./sessions/relocate.ts";
 import { messagesStamp, writeTextSession } from "./sessions/text.ts";
 import {
   importedThreadId,
   type ImportedThread,
   type ImportSource,
   type T3Api,
+  type T3Provider,
 } from "./t3/api.ts";
+import { isEffortOption } from "./t3/history.ts";
 import { errorMessage } from "./util/misc.ts";
 import { deepestContaining, realPath } from "./util/paths.ts";
 
@@ -28,6 +32,7 @@ export interface ApplyContext {
   map: PathMap;
   /** Keeps the links on disk after every step, so an interrupted run loses none. */
   save: () => void;
+  writeHistory?: (jobs: HistoryJob[]) => Promise<Map<string, HistoryResult>>;
   /** Stops between two steps. */
   signal: AbortSignal;
   onStep: (step: Step, failure: string | null, notes: string[]) => void;
@@ -36,11 +41,13 @@ export interface ApplyContext {
 /** How a conversation in Orca is named to T3 Code when its messages are imported. */
 const importSource = (
   installationId: string,
-  session: Pick<OrcaSession, "agent" | "id">,
+  session: Pick<OrcaSession, "agent" | "id" | "chatId" | "switches">,
   revision: number,
 ): ImportSource => ({
   environmentId: `orca:${installationId}`,
-  threadId: `${session.agent}:${session.id}`,
+  threadId: session.chatId && session.switches?.length
+    ? `chat:${session.chatId}`
+    : `${session.agent}:${session.id}`,
   handoffId: `r${revision}`,
 });
 
@@ -59,8 +66,14 @@ export async function applyPlan(
   // more than was asked for and so make a text import unnecessary.
   const order = ({ do: what }: Step) =>
     what === "orca.addRepo" || what === "t3.addProject" ? 0 : what === "t3.importRecent" ? 1 : 2;
+  const histories: Extract<Step, { do: "orca.history" }>[] = [];
+  const failedCopies = new Set<string>();
   for (const step of [...plan.steps].sort((a, b) => order(a) - order(b))) {
     if (context.signal.aborted) break;
+    if (step.do === "orca.history") {
+      histories.push(step);
+      continue;
+    }
     const notes: string[] = [];
     let failure: string | null = null;
     try {
@@ -68,10 +81,38 @@ export async function applyPlan(
       applied++;
     } catch (error) {
       failure = errorMessage(error);
+      if (step.do === "orca.addThread" || step.do === "orca.refresh") failedCopies.add(step.thread.id);
       failed++;
     }
     context.save();
     context.onStep(step, failure, notes);
+  }
+  // The writer runs only after the last runtime RPC. Unfinished imports retain the original
+  // cursor and will be picked up again without creating another tab.
+  if (histories.length && !context.signal.aborted) {
+    const byThread = new Map(context.links.threads.map((link) => [link.t3, link]));
+    const jobs = histories.flatMap(({ thread, refreshPath }) => {
+      if (failedCopies.has(thread.id)) return [];
+      const link = byThread.get(thread.id);
+      const parent = thread.fork && byThread.get(thread.fork.parentThreadId);
+      return link?.history ? [{ thread, link, parent, refreshPath }] : [];
+    });
+    const results = jobs.length && context.writeHistory
+      ? await context.writeHistory(jobs).catch((error: unknown) =>
+          new Map(jobs.map(({ thread }) => [thread.id, { error: errorMessage(error) }] as const)))
+      : new Map<string, HistoryResult>();
+    context.save();
+    for (const step of histories) {
+      const result: HistoryResult | undefined = results.get(step.thread.id);
+      const failure = result ? result.error ?? null : failedCopies.has(step.thread.id)
+        ? "The session copy failed. Kept the previous history."
+        : "Could not claim a fresh Orca chat for this history.";
+      if (failure) failed++;
+      else applied++;
+      context.onStep(step, failure, failure ? [] : [
+        `${result?.count} journal items, ${result?.switches} harness switches verified`,
+      ]);
+    }
   }
   return { applied, failed };
 }
@@ -173,7 +214,8 @@ class Run {
     const { thread, path, agent, session, kind } = step;
     const repoId = this.repoOf.get(step.project.id);
     if (!repoId) throw new Error("Its project is not in Orca.");
-    let link = this.links.threads.find((entry) => entry.t3 === thread.id);
+    const linked = (entry: ThreadLink) => entry.t3 === thread.id && entry !== step.replaces;
+    let link = this.links.threads.find(linked);
     if (!link) {
       link = {
         t3: thread.id,
@@ -181,6 +223,7 @@ class Run {
         session,
         kind,
         from: "t3",
+        ...(step.sourceFile ? { sourceFile: step.sourceFile } : {}),
         title: null,
         pinned: null,
         pullRequest: null,
@@ -188,20 +231,51 @@ class Run {
         orcaSeen: "",
       };
       if (!step.listed) await this.write(link, thread, path);
+      if (step.replaces) this.retire(step.replaces, note);
       this.links.threads.push(link);
     }
     const workspace = await this.workspaceFor(repoId, path, step.worktree !== null);
     if (step.worktree === "own" && !workspace.main) await this.dressUp(workspace, thread, link);
-    if (!step.open) {
+    if (!step.open && !step.nativeHistory) {
       link.title ??= thread.title;
       return;
     }
-    const chatId = await this.orca.openChat({ workspaceId: workspace.id, agent, session });
+    const open = { workspaceId: workspace.id, agent, session };
+    const options = t3DriverOf(agent) === thread.driver && thread.model
+      ? { model: thread.model, ...(thread.effort ? { effort: thread.effort } : {}) }
+      : undefined;
+    const chat = await this.orca.createChat({ ...open, options }).catch((error: unknown) => {
+      if (!options || !(error instanceof ChatRefused) || error.reason !== "optionRejected") throw error;
+      note("Orca could not use this model selection. Its own default was kept.");
+      return this.orca.createChat(open);
+    });
+    const chatId = chat.id;
     link.opened = true;
+    link.chatId = chatId;
+    if (chat.existing) {
+      note("Orca already owns this chat. Kept its name, history and open state.");
+      return;
+    }
+    if (chat.cursor && link.from === "t3" && step.nativeHistory) {
+      const driver = orcaAgentOf(thread.driver) ?? thread.driver;
+      const source = thread.nativeId ? conversationKey(driver, thread.nativeId) : null;
+      link.history = { chatId, source, seen: "", cursor: chat.cursor };
+    }
     await this.orca.renameChat(chatId, thread.title).catch((error: unknown) => {
       note(`its title was not carried over: ${errorMessage(error)}`);
     });
     link.title = thread.title;
+    if (!step.open && chat.cursor) await this.orca.closeChat(chatId);
+  }
+
+  /** Forgets the copy a full one replaced, and removes it while it is just what this tool wrote. */
+  private retire(old: ThreadLink, note: Note): void {
+    const index = this.links.threads.indexOf(old);
+    if (index >= 0) this.links.threads.splice(index, 1);
+    if (old.kind !== "copy" || old.written === undefined) return;
+    if (!removeCopy(old.session, old.written)) {
+      note("its earlier Antigravity copy was used since, so it stays in Session History");
+    }
   }
 
   /** Gives a worktree what its thread has, without overwriting what a person set in Orca. */
@@ -226,6 +300,15 @@ class Run {
   private async write(link: ThreadLink, thread: T3Thread, cwd: string): Promise<void> {
     const { session: id, agent } = link;
     const { title, branch } = thread;
+    if (link.kind === "relocated") {
+      if (!thread.nativeId || !link.sourceFile) throw new Error("Missing original transcript.");
+      const made = relocateSession({
+        agent, session: id, cwd, nativeId: thread.nativeId, sourceFile: link.sourceFile,
+        file: link.file, written: link.written,
+      });
+      Object.assign(link, made, { t3Seen: thread.updatedAt, orcaSeen: "" });
+      return;
+    }
     if (link.kind === "copy") {
       const { baseDir } = this.t3.connection;
       const from = baseDir && findInT3(baseDir, id);
@@ -235,16 +318,16 @@ class Run {
       return;
     }
     if (!isPortableAgent(agent)) throw new Error(`Cannot write a ${agent} session.`);
-    const messages = await this.t3.messages(thread.id);
+    const messages = await this.t3.messages(thread.id, thread.runs);
     if (messages.length === 0) throw new Error("The thread has no messages to copy.");
     if (link.file && messagesStamp(link.file) !== link.written) {
       throw new Error("The copy was continued in Orca just now, so it was left as it is.");
     }
     const model = t3DriverOf(agent) === thread.driver ? thread.model : null;
-    const session = { agent, id, cwd, branch, title, model, messages };
-    const file = writeTextSession(session, link.file);
+    const session = { agent, id, cwd, branch, title, model, messages, preserveTurns: thread.mixed };
+    const file = writeTextSession(session, link.file, !link.file);
     const written = messagesStamp(file)!;
-    Object.assign(link, { file, written, t3Seen: thread.updatedAt, orcaSeen: "" });
+    Object.assign(link, { file, written, textVersion: 2, t3Seen: thread.updatedAt, orcaSeen: "" });
   }
 
   private async workspaceFor(
@@ -283,10 +366,11 @@ class Run {
   ): Promise<void> {
     const projectId = this.projectFor(step.repo.id);
     const root = this.map.toT3(step.repo.path)!;
+    const previous = await this.t3.importedThreads();
     await this.t3.importRecent({ id: projectId, root });
     for (const link of step.refresh) link.orcaSeen = "";
     this.imported = await this.t3.importedThreads();
-    await this.dropEchoes();
+    await this.dropEchoes(previous);
     const missing: OrcaSession[] = [];
     for (const session of step.sessions) {
       if (!(await this.linkImported(session))) missing.push(session);
@@ -303,16 +387,22 @@ class Run {
   }
 
   /** T3 Code's import reads every session there is, also those this tool wrote for Orca. */
-  private async dropEchoes(): Promise<void> {
-    for (const { kind, from, session } of this.links.threads) {
-      const echo = kind === "text" && from === "t3" ? this.imported.get(session) : undefined;
-      if (echo && !echo.used) await this.t3.deleteThread(echo.id);
+  private async dropEchoes(previous: Map<string, ImportedThread>): Promise<void> {
+    for (const { kind, from, session, agent, file, written } of this.links.threads) {
+      if (from !== "t3" || !file || !written || (kind !== "text" && kind !== "relocated")) continue;
+      const key = conversationKey(agent, session);
+      const echo = this.imported.get(key);
+      if (!echo || echo.used || previous.has(key)) continue;
+      if (this.links.threads.some((l) => l.t3 === echo.id) || !(await this.t3.isUnused(echo.id))) continue;
+      await this.t3.deleteThread(echo.id);
+      this.imported.delete(key);
     }
   }
 
   /** Links a conversation T3 Code's own import has brought in. False when it has not. */
   private async linkImported(session: OrcaSession): Promise<boolean> {
-    const thread = this.imported.get(session.id);
+    if (session.switches?.length) return false;
+    const thread = this.imported.get(conversationKey(session.agent, session.id));
     if (!thread) return false;
     const link: ThreadLink = {
       t3: thread.id,
@@ -325,7 +415,7 @@ class Run {
       pullRequest: null,
       t3Seen: "",
       orcaSeen: revisionOf(session),
-      ...(session.chatId === null ? {} : { opened: true }),
+      ...(session.chatId === null ? {} : { opened: true, chatId: session.chatId }),
     };
     this.links.threads.push(link);
     if ((session.chatId !== null || session.named) && session.title !== thread.title) {
@@ -357,9 +447,17 @@ class Run {
     const { session, projectId, worktreePath, replaces } = input;
     const messages = await this.orca.messages(session);
     if (messages.length === 0) throw new Error("The conversation has no messages to copy.");
-    if (replaces) await this.assertUnused(replaces.t3);
+    if (replaces) {
+      const previous = importSource(this.orca.connection.installationId, session, replaces.revision ?? 1);
+      const keys = [previous.threadId, `${session.agent}:${session.id}`, ...(replaces.aliases ?? [])];
+      if (replaces.from !== "orca" || replaces.kind !== "text" ||
+          !keys.some((threadId) => importedThreadId({ ...previous, threadId }) === replaces.t3)) {
+        throw new Error("Could not verify ownership of the previous T3 Code import. Kept both sides.");
+      }
+      await this.assertUnused(replaces.t3);
+    }
     const revision = (replaces?.revision ?? 0) + 1;
-    const provider = await this.providerFor(session);
+    const provider = providerFor(session, await this.t3.providers());
     const { threadId, omitted } = await this.t3.importText({
       source: importSource(this.orca.connection.installationId, session, revision),
       ...{ projectId, title: session.title, worktreePath },
@@ -371,6 +469,7 @@ class Run {
     if (!session.open) await this.t3.settleThread(threadId);
     if (replaces) {
       const older = replaces.t3;
+      if (threadId === older) throw new Error("T3 Code returned the previous thread. Kept it.");
       await this.assertUnused(older);
       Object.assign(replaces, { t3: threadId, revision, orcaSeen: revisionOf(session) });
       await this.t3.deleteThread(older);
@@ -388,34 +487,40 @@ class Run {
       t3Seen: "",
       orcaSeen: revisionOf(session),
       revision,
-      ...(session.chatId === null ? {} : { opened: true }),
+      ...(session.chatId === null ? {} : { opened: true, chatId: session.chatId }),
     });
     return omitted;
   }
 
   /** A turn may have started in the copy since the plan was made. Then it is no longer a copy. */
   private async assertUnused(threadId: string): Promise<void> {
-    if (await this.t3.hasRuns(threadId)) {
+    if (!(await this.t3.isUnused(threadId))) {
       throw new Error("The copy was continued in T3 Code just now, so it was left as it is.");
     }
   }
+}
 
-  /** The T3 Code provider that continues a conversation: the same agent when it is set up there. */
-  private async providerFor(session: OrcaSession): Promise<{ instanceId: string; model: string }> {
-    const providers = await this.t3.providers();
-    const ready = providers.filter((entry) => entry.enabled && entry.installed !== false);
-    const driver = t3DriverOf(session.agent);
-    const same = ready.find((entry) => entry.driver === driver);
-    const chosen = same ?? ready.find((entry) => entry.models.length > 0) ?? ready[0];
-    if (!chosen) throw new Error("T3 Code has no agent set up to continue it.");
-    const slugs = chosen.models.map((model) => model.slug);
-    const keeps = same && session.model !== null;
-    const model =
-      (keeps && (slugs.length === 0 || slugs.includes(session.model!)) ? session.model : null) ??
-      chosen.models.find((entry) => entry.isDefault)?.slug ??
-      slugs[0] ??
-      session.model ??
-      "default";
-    return { instanceId: chosen.instanceId, model };
-  }
+/** Prefer the provider instance advertising the selected model. Send an effort only when
+ * this exact model supports it, using that driver's own option id. */
+export function providerFor(
+  session: Pick<OrcaSession, "agent" | "model" | "effort">, providers: T3Provider[],
+) {
+  const ready = providers.filter((entry) => entry.enabled && entry.installed !== false);
+  const driver = t3DriverOf(session.agent);
+  const matching = ready.filter((entry) => entry.driver === driver);
+  const same = matching.find((entry) => entry.models.some((m) => m.slug === session.model))
+    ?? matching[0];
+  const chosen = same ?? ready.find((entry) => entry.models.length > 0) ?? ready[0];
+  if (!chosen) throw new Error("T3 Code has no agent set up to continue it.");
+  const exact = same?.models.find((m) => m.slug === session.model);
+  const model = exact?.slug ?? (same && !same.models.length ? session.model : null) ??
+    chosen.models.find((entry) => entry.isDefault)?.slug ??
+    chosen.models[0]?.slug ?? session.model ?? "default";
+  const effort = session.effort;
+  const descriptor = exact?.capabilities?.optionDescriptors?.find((opt) =>
+    isEffortOption(opt.id) && opt.options?.some((o) => o.id === effort));
+  return {
+    instanceId: chosen.instanceId, model,
+    ...(effort && descriptor ? { options: [{ id: descriptor.id, value: effort }] } : {}),
+  };
 }

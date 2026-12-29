@@ -32,11 +32,15 @@ const isConversationId = (id: string): boolean => /^[A-Za-z0-9_-]{1,128}$/.test(
 const databaseOf = (home: string, id: string): string =>
   join(home, "conversations", `${id}.db`);
 
-/** Changes whenever the conversation is written, also while its newest rows are in the log file. */
+/**
+ * Changes whenever the conversation is written, also while its newest rows are in the log file. An
+ * empty log counts as none: SQLite leaves one behind when a program only reads the conversation.
+ */
 export function conversationStamp(home: string, id: string): string | null {
   const database = databaseOf(home, id);
   const stamp = fileStamp(database);
-  return stamp && `${stamp}|${fileStamp(`${database}-wal`) ?? "-"}`;
+  const log = fileStamp(`${database}-wal`);
+  return stamp && `${stamp}|${log === null || log.startsWith("0:") ? "-" : log}`;
 }
 
 /** The private Antigravity home of this T3 Code installation that holds a conversation. */
@@ -77,6 +81,9 @@ export async function copyConversation(input: {
     const original = await stageStable(from, id, staging);
     const staged = join(staging, `${id}.db`);
     settleDatabase(staged);
+    if (conversationStamp(to, id) !== existing) {
+      throw new Error("Antigravity changed while staging the copy. Kept its conversation.");
+    }
     mkdirSync(join(to, "conversations"), { recursive: true, mode: 0o700 });
     mkdirSync(join(to, "brain"), { recursive: true, mode: 0o700 });
     for (const name of readdirSync(join(staging, "brain"))) {
@@ -95,6 +102,56 @@ export async function copyConversation(input: {
   } finally {
     rmSync(staging, { recursive: true, force: true });
   }
+}
+
+/**
+ * Removes a copy this tool made, as long as it still is just that: `written` is its stamp then.
+ * False when it is gone or someone has used it since, and then it stays.
+ */
+export function removeCopy(id: string, written: string, home = antigravityHome()): boolean {
+  if (!isConversationId(id) || conversationStamp(home, id) !== written) return false;
+  // The database goes first: without it the conversation no longer counts as there.
+  const database = databaseOf(home, id);
+  for (const suffix of ["", "-wal", "-shm"]) rmSync(database + suffix, { force: true });
+  rmSync(join(home, "brain", id), { recursive: true, force: true });
+  const file = join(home, `${SUMMARIES}.db`);
+  if (!existsSync(file)) return true;
+  const summaries = new DatabaseSync(file);
+  try {
+    summaries.exec("PRAGMA busy_timeout = 5000");
+    const exists = summaries.prepare("SELECT 1 FROM sqlite_master WHERE name = ?").get(SUMMARIES);
+    if (exists) summaries.prepare(`DELETE FROM ${SUMMARIES} WHERE conversation_id = ?`).run(id);
+  } finally {
+    summaries.close();
+  }
+  return true;
+}
+
+/**
+ * Why Orca will not open Antigravity conversations as chats, or null. Its Antigravity chats need agy
+ * signed in with Google, and it reads agy's settings to tell: a file it cannot parse, or one that
+ * names a model provider, means an API key to it, and it refuses with "hostUnsupported".
+ */
+export function antigravityChatBlocker(home = antigravityHome()): string | null {
+  const file = join(home, "settings.json");
+  let text: string;
+  try {
+    text = readFileSync(file, "utf8");
+  } catch {
+    return null;
+  }
+  const why = "Orca opens Antigravity chats only while agy signs in with Google, but";
+  let settings: unknown;
+  try {
+    settings = JSON.parse(text.replace(/^\uFEFF/, ""));
+  } catch {
+    return `${why} ${file} is not valid JSON (fix it, then run again)`;
+  }
+  const provider =
+    typeof settings === "object" && settings !== null && "modelProvider" in settings
+      ? settings.modelProvider
+      : undefined;
+  return provider ? `${why} ${file} sets "modelProvider" (remove it, then run again)` : null;
 }
 
 /** Copies the files until none changed underneath the copy, and returns the stamp they had. */
@@ -120,12 +177,21 @@ async function stageStable(from: string, id: string, staging: string): Promise<s
       cpSync(brain, join(staging, "brain", conversation), {
         recursive: true,
         preserveTimestamps: true,
-        filter: (path) => !lstatSync(path).isSymbolicLink(),
+        filter: copiable,
       });
     }
     if (conversationStamp(from, id) === before) return before;
   }
   throw new Error("The conversation keeps changing. Try again when its turn has ended.");
+}
+
+/**
+ * Folders and plain files only. A link can point anywhere, and a pipe or socket a command left in
+ * the agent's scratch folder cannot be copied: Node 26 even stops on one with an internal error.
+ */
+function copiable(path: string): boolean {
+  const entry = lstatSync(path);
+  return entry.isDirectory() || entry.isFile();
 }
 
 /** Conversations its subagents ran in, which its own transcript refers to. */

@@ -11,6 +11,7 @@ import {
   T3_IMPORT_WINDOW_MS,
   type PortableAgent,
 } from "./agents.ts";
+import { sameSource } from "./forks.ts";
 import {
   revisionOf,
   type LinkKind,
@@ -26,6 +27,7 @@ import {
   type ThreadLink,
 } from "./model.ts";
 import type { PathMap } from "./pathmap.ts";
+import { relocatedId } from "./sessions/relocate.ts";
 import { deepestContaining, pathKey, samePath } from "./util/paths.ts";
 
 export type Direction = "t3-to-orca" | "orca-to-t3";
@@ -46,6 +48,8 @@ export interface PlanOptions {
   prefer: Prefer;
   /** Always copy messages instead of sharing the agent's session. */
   textOnly: boolean;
+  /** Use Orca's offline writer to align the journal after adopting the active provider. */
+  nativeHistory?: boolean;
   /** The agent that continues a conversation whose own agent cannot. */
   textAgent: PortableAgent | null;
   now: number;
@@ -65,6 +69,8 @@ export interface FileFacts {
   textId: (threadId: string) => string;
   /** The id of the thread a session's first text import makes. */
   importedId: (session: OrcaSession) => string;
+  /** Why Orca will refuse to open this agent's conversations as chats, or null. */
+  chatBlocker: (agent: string) => string | null;
 }
 
 export type Step =
@@ -84,7 +90,13 @@ export type Step =
       /** Orca lists the conversation already, so nothing needs to be written first. */
       listed: boolean;
       open: boolean;
+      /** Create a journal even for a settled thread, then close only the tab we just made. */
+      nativeHistory: boolean;
+      sourceFile?: string;
+      /** The link of an earlier copy that never became a chat, which this one replaces. */
+      replaces: ThreadLink | null;
     }
+  | { do: "orca.history"; thread: T3Thread; project: T3Project; refreshPath?: string }
   | { do: "orca.refresh"; thread: T3Thread; path: string; link: ThreadLink }
   | { do: "orca.renameChat"; link: ThreadLink; chatId: string; title: string }
   | {
@@ -161,10 +173,16 @@ class Planner {
   private readonly sessionsByKey = new Map<string, OrcaSession>();
   private readonly linkByThread = new Map<string, ThreadLink>();
   private readonly linkByKey = new Map<string, ThreadLink>();
+  private readonly sessionsByChat = new Map<string, OrcaSession>();
+  private readonly plannedSessions = new Set<string>();
+  /** A project-wide import here would also import fragments of a multi-harness chat. */
+  private readonly avoidBulk = new Set<string>();
   /** Conversations of every T3 Code thread, also archived ones and those of subagents. */
   private readonly keysInT3 = new Set<string>();
   /** Threads this plan adds to Orca, whose step carries everything about them. */
   private readonly adding = new Set<string>();
+  /** A changed native handle or journal must also block linked file refreshes. */
+  private readonly protectedThreads = new Set<string>();
   private readonly t3: T3Side;
   private readonly orca: OrcaSide;
   private readonly links: Links;
@@ -190,11 +208,44 @@ class Planner {
     this.toT3 = options.directions.has("orca-to-t3");
     for (const session of orca.sessions) {
       this.sessionsByKey.set(conversationKey(session.agent, session.id), session);
+      if (session.chatId) this.sessionsByChat.set(session.chatId, session);
+      for (const alias of session.aliases ?? []) this.keysInT3.add(alias);
+      if ((session.switches?.length || session.historyUnavailable) && session.cwd) {
+        const place = this.placeOf(session.cwd);
+        if (place) this.avoidBulk.add(place.repo.id);
+      }
     }
-    for (const link of links.threads) this.indexLink(link);
+    for (const link of links.threads) {
+      const chat = link.chatId && this.sessionsByChat.get(link.chatId);
+      // An Orca chat can change its provider id in place. Neither id is a new conversation.
+      if (chat && conversationKey(chat.agent, chat.id) !== conversationKey(link.agent, link.session)) {
+        const old = conversationKey(link.agent, link.session);
+        link.aliases = [...new Set([...(link.aliases ?? []), old])];
+        link.agent = chat.agent;
+        link.session = chat.id;
+        if (link.from === "t3") {
+          delete link.file;
+          delete link.written;
+          delete link.history;
+          link.kind = "shared";
+        }
+      }
+      for (const alias of link.aliases ?? []) this.keysInT3.add(alias);
+      this.indexLink(link);
+    }
     for (const thread of t3.threads) {
       const key = this.keyOf(thread);
       if (key !== null) this.keysInT3.add(key);
+      // Also the sessions of the agents it switched away from, which Orca lists as well.
+      for (const { driver, nativeId } of thread.conversations) {
+        const agent = orcaAgentOf(driver);
+        if (agent === null) continue;
+        const alias = conversationKey(agent, nativeId);
+        this.keysInT3.add(alias);
+        const cwd = thread.mixed && this.toT3 && this.sessionsByKey.get(alias)?.cwd;
+        const place = cwd && this.placeOf(cwd);
+        if (place) this.avoidBulk.add(place.repo.id);
+      }
     }
   }
 
@@ -346,21 +397,33 @@ class Planner {
   /** Links conversations both sides already have, from an earlier run or because they share it. */
   private recoverLinks(byProject: Map<string, Pair>): void {
     const { textId, importedId } = this.files;
-    const byText = new Map(this.orca.sessions.map((session) => [session.id, session]));
+    const byText = new Map(this.orca.sessions
+      .filter((session) => isPortableAgent(session.agent))
+      .map((session) => [session.id, session]));
     const byImport = new Map(this.orca.sessions.map((session) => [importedId(session), session]));
     const threads = this.t3.threads.filter(
-      (thread) => !thread.subagent && byProject.has(thread.projectId),
+      (thread) => !thread.subagent && !thread.busy && byProject.has(thread.projectId),
     );
     // Copies first: T3 Code can also have imported the session of one, as another thread.
     for (const thread of threads) {
+      const agent = orcaAgentOf(thread.driver);
+      if (agent === "pi" || agent === "claude") {
+        const key = conversationKey(agent, relocatedId(textId(thread.id)));
+        this.addLink(thread, this.sessionsByKey.get(key), "relocated", "t3");
+      }
       this.addLink(thread, byText.get(textId(thread.id)), "text", "t3");
       this.addLink(thread, byImport.get(thread.id), "text", "orca");
     }
     for (const thread of threads) {
+      if (!this.t3.local || this.options.textOnly) continue;
       const key = this.keyOf(thread);
       const session = key === null ? undefined : this.sessionsByKey.get(key);
+      // Only a fresh chat can adopt a partial native session and receive the full history.
+      if (thread.mixed && (!this.options.nativeHistory || session?.chatId ||
+          !session || !this.available(session.agent))) continue;
+      if (session?.switches?.length || session?.historyUnavailable) continue;
       const copied = session?.agent === "antigravity" && this.t3.local;
-      const from = thread.id.startsWith("import:") ? "orca" : "t3";
+      const from = thread.id.startsWith("import:") && !this.options.nativeHistory ? "orca" : "t3";
       this.addLink(thread, session, copied ? "copy" : "shared", from);
     }
   }
@@ -382,6 +445,9 @@ class Planner {
       agent: session.agent,
       session: session.id,
       ...{ kind, from, title: null, pinned: null, pullRequest: null, t3Seen: "", orcaSeen: "" },
+      ...(kind === "shared" && session.agent === "codex" && thread.id.startsWith("import:") &&
+          this.options.nativeHistory ? { sourceFile: session.file } : {}),
+      ...(session.chatId ? { chatId: session.chatId, opened: true } : {}),
     };
     this.links.threads.push(link);
     this.indexLink(link);
@@ -391,22 +457,69 @@ class Planner {
     if (!this.toOrca) return;
     const { options } = this;
     const users = this.worktreeUsers(byProject);
+    const branches: { project: T3Project; thread: T3Thread; link: ThreadLink; detailed: boolean }[] = [];
     for (const thread of this.t3.threads) {
       const project = byProject.get(thread.projectId)?.project;
       if (!project || thread.subagent || (thread.empty && thread.nativeId === null)) continue;
       if (thread.archived && !options.archived) continue;
       if (options.since !== null && Date.parse(thread.updatedAt) < options.since) continue;
-      const link = this.linkByThread.get(thread.id);
+      let link = this.linkByThread.get(thread.id);
       const session = link && this.sessionsByKey.get(conversationKey(link.agent, link.session));
       const wantsChat =
         options.open === "all" || (options.open === "active" && !thread.settled && !thread.archived);
+      const detailed = Boolean(options.nativeHistory && !thread.empty &&
+        (!link || link.from === "t3") && (thread.runs?.length || thread.id.startsWith("import:")) &&
+        (thread.driver !== "antigravity" || thread.runs?.some((r) => r.completedAt)));
+      const key = this.keyOf(thread);
+      if (detailed && !link && key && this.sessionsByKey.get(key)?.chatId) {
+        this.skip("a native session already belongs to an Orca chat; kept that chat intact");
+        continue;
+      }
+      if (session?.busy) {
+        this.skip("chat is running a turn in Orca (the next run picks it up)");
+        continue;
+      }
+      let replaces: ThreadLink | null = null;
+      let sourceFile: string | undefined;
       if (link) {
-        if (session?.chatId) link.opened = true;
-        if (!wantsChat || !session || link.opened || !this.canOpen(link.agent)) continue;
+        const history = link.history;
+        if (history && session) {
+          const source = history.source !== undefined ? history.source :
+            link.kind === "shared" || link.kind === "copy" ? conversationKey(link.agent, link.session) : key;
+          const current = thread.nativeId
+            ? conversationKey(orcaAgentOf(thread.driver) ?? thread.driver, thread.nativeId) : null;
+          const cursor = `${history.cursor.epoch}:${history.cursor.sequence}`;
+          if (source !== current || session.chatId !== history.chatId || session.historyUnavailable ||
+              (session.journalRevision && session.journalRevision !== cursor)) {
+            this.protectedThreads.add(thread.id);
+            this.skip("the linked harness or Orca history changed; kept both conversations");
+            continue;
+          }
+          if (!thread.busy) {
+            if (thread.fork && options.nativeHistory) branches.push({ project, thread, link, detailed });
+            else this.updateHistory(project, thread, link, detailed);
+          }
+          continue;
+        }
+        if (session?.chatId) {
+          link.opened = true;
+          link.chatId ??= session.chatId;
+        }
+        // Honour an explicit folder move without changing the original transcript.
+        const mapped = session?.cwd && this.map.toOrca(session.cwd);
+        if (detailed && link.kind === "shared" && !link.opened && session?.cwd && mapped &&
+            (link.agent === "claude" || link.agent === "pi") &&
+            !samePath(this.files.canonical(session.cwd), this.files.canonical(mapped))) {
+          sourceFile = session.file;
+        }
+        if (sourceFile || (this.outdated(thread, link) && !(detailed && this.available(link.agent)))) {
+          replaces = link;
+          link = undefined;
+        } else if ((!wantsChat && !detailed) || !session || link.opened || !this.canOpen(link.agent)) continue;
       }
       // Another thread stands for this conversation already.
-      const key = this.keyOf(thread);
-      if (!link && key !== null && this.linkByKey.has(key)) continue;
+      const holder = key === null ? undefined : this.linkByKey.get(key);
+      if (!link && holder !== undefined && holder !== replaces && !thread.mixed) continue;
       if (thread.busy) {
         this.skip("thread is running a turn in T3 Code (the next run picks it up)");
         continue;
@@ -416,7 +529,9 @@ class Planner {
         this.skip("thread's folder does not exist on this machine");
         continue;
       }
-      const copy = link ?? this.copyOf(thread);
+      const copy = sourceFile && session
+        ? { agent: session.agent, kind: "relocated" as const, session: relocatedId(this.files.textId(thread.id)) }
+        : link ?? this.copyOf(thread, detailed);
       if (!copy) {
         this.skip("neither Claude nor Codex is there to continue this agent's conversation");
         continue;
@@ -431,6 +546,14 @@ class Planner {
         path === this.map.toOrca(thread.worktreePath) &&
         !samePath(thread.worktreePath, project.root);
       const alone = users.get(pathKey(this.files.canonical(path)))?.length === 1;
+      const copyKey = conversationKey(copy.agent, copy.session);
+      if (this.plannedSessions.has(copyKey)) continue;
+      this.plannedSessions.add(copyKey);
+      const adopt = (wantsChat || detailed) && this.canOpen(copy.agent);
+      const nativeHistory = detailed && adopt && !(link?.kind === "copy" && !link.written);
+      if (detailed && adopt && !nativeHistory) {
+        this.skip("kept an Antigravity session whose original copy could not be verified");
+      }
       this.adding.add(thread.id);
       this.steps.push({
         do: "orca.addThread",
@@ -442,15 +565,68 @@ class Planner {
         agent: copy.agent,
         session: copy.session,
         listed: link !== undefined,
-        open: wantsChat && this.canOpen(copy.agent),
+        open: wantsChat && adopt,
+        nativeHistory,
+        sourceFile,
+        replaces,
       });
+      if (nativeHistory) this.steps.push({ do: "orca.history", project, thread });
     }
+    // A previously missing parent can arrive in this run, even after its child in the shell.
+    // Reconcile the child once, without opening a tab or requiring a new T3 message.
+    const pending = new Set(this.steps.flatMap((step) => step.do === "orca.history" ? [step.thread.id] : []));
+    for (const { project, thread, link, detailed } of branches) {
+      const fork = thread.fork!;
+      const parent = this.linkByThread.get(fork.parentThreadId);
+      const available = !!parent?.history?.seen && parent.history.chatId === parent.chatId &&
+        this.sessionsByChat.has(parent.history.chatId);
+      const importing = pending.has(fork.parentThreadId);
+      const repair = !link.fork || !sameSource(link.fork, fork) ||
+        (!link.fork.parentChatId && (available || importing)) ||
+        (!!fork.sourceRunId && !link.fork.sourceItemId && importing);
+      this.updateHistory(project, thread, link, detailed, repair);
+    }
+  }
+
+  /** A native mirror and its journal must advance together. Never let a portable sync
+   * repopulate the active Antigravity log directory ahead of the offline writer. */
+  private updateHistory(
+    project: T3Project, thread: T3Thread, link: ThreadLink, detailed: boolean, repair = false,
+  ): void {
+    const revision = link.kind === "copy" ? this.files.privateStamp(link.session) : thread.updatedAt;
+    const refresh = link.kind !== "shared" && !!link.t3Seen && revision !== link.t3Seen;
+    if (!refresh && !repair && link.history!.seen === thread.updatedAt) return;
+    if (!this.options.nativeHistory) return this.skip("update native history with to-orca --native-history");
+    if (!detailed || !revision) return this.skip("missing source history; kept the existing native chat");
+    if (link.kind !== "shared" && !this.files.untouched(link)) return this.skip(CONTINUED);
+    const path = refresh ? this.folderOf(thread, project) : undefined;
+    if (path === null) return this.skip("thread's folder does not exist on this machine");
+    this.steps.push({ do: "orca.history", project, thread, ...(path ? { refreshPath: path } : {}) });
+  }
+
+  /**
+   * A copy of a mixed thread made before those went as text: its current agent's own session, which
+   * starts with a summary of the turns before. While it is not a chat, a full copy takes its place.
+   */
+  private outdated(thread: T3Thread, link: ThreadLink): boolean {
+    return thread.mixed && (link.kind === "shared" || link.kind === "copy") &&
+      link.from === "t3" && !link.opened;
+  }
+
+  private available(agent: string): boolean {
+    return opensAsOrcaChat(agent) && this.orca.agents.includes(agent) &&
+      this.files.chatBlocker(agent) === null;
   }
 
   private canOpen(agent: string): boolean {
     if (!opensAsOrcaChat(agent)) return false;
-    if (this.orca.agents.includes(agent)) return true;
-    this.skip(`chat not opened in Orca: ${agentName(agent)} is not installed there`);
+    if (!this.orca.agents.includes(agent)) {
+      this.skip(`chat not opened in Orca: ${agentName(agent)} is not installed there`);
+      return false;
+    }
+    const blocker = this.files.chatBlocker(agent);
+    if (blocker === null) return true;
+    this.skip(`chat not opened in Orca: ${blocker}`);
     return false;
   }
 
@@ -462,11 +638,15 @@ class Planner {
     return root !== null && this.files.folder(root).exists ? root : null;
   }
 
-  /** The best copy Orca can get of a thread it does not list yet. */
-  private copyOf(thread: T3Thread): Pick<ThreadLink, "kind" | "agent" | "session"> | null {
+  /**
+   * The best copy Orca can get of a thread it does not list yet. A mixed thread goes as text: only
+   * T3 Code has all of its turns.
+   */
+  private copyOf(thread: T3Thread, detailed: boolean): Pick<ThreadLink, "kind" | "agent" | "session"> | null {
     const own = orcaAgentOf(thread.driver);
     if (
       own === "antigravity" &&
+      (!thread.mixed || (detailed && this.available(own))) &&
       thread.nativeId &&
       this.t3.local &&
       !this.options.textOnly &&
@@ -474,7 +654,8 @@ class Planner {
     ) {
       return { kind: "copy", agent: own, session: thread.nativeId };
     }
-    const agent = own && isPortableAgent(own) ? own : this.options.textAgent;
+    const agent = own && isPortableAgent(own) && (this.orca.agents.includes(own) || !this.options.textAgent)
+      ? own : this.options.textAgent;
     return agent && { kind: "text", agent, session: this.files.textId(thread.id) };
   }
 
@@ -483,14 +664,21 @@ class Planner {
     const { options } = this;
     const recent = new Map<string, { sessions: OrcaSession[]; extra: number }>();
     for (const session of this.orca.sessions) {
-      if (this.linkOfSession(session) || session.messageCount === 0) continue;
+      if (this.linkOfSession(session)) continue;
       if (this.keysInT3.has(conversationKey(session.agent, session.id))) continue;
       const place = session.cwd === null ? null : this.placeOf(session.cwd);
       if (!place || !byRepo.has(place.repo.id)) continue;
+      if (session.historyUnavailable) {
+        this.skip("Orca chat history could not be read completely");
+        continue;
+      }
+      if (session.messageCount === 0) continue;
       const usedAt = Date.parse(session.updatedAt);
       const sharable =
         this.t3.local &&
         !options.textOnly &&
+        !this.avoidBulk.has(place.repo.id) &&
+        !session.switches?.length &&
         importsIntoT3(session.agent) &&
         Date.parse(session.savedAt) >= options.now - T3_IMPORT_WINDOW_MS;
       const group = recent.get(place.repo.id) ?? { sessions: [], extra: 0 };
@@ -542,10 +730,15 @@ class Planner {
       const session = this.sessionsByKey.get(conversationKey(link.agent, link.session));
       const pair = thread && byProject.get(thread.projectId);
       // One side deleted it, or its project is out of scope: the other side keeps its copy.
-      if (!thread || !session || !pair?.repo || this.adding.has(thread.id)) continue;
+      if (!thread || !session || !pair?.repo || this.adding.has(thread.id) ||
+          this.protectedThreads.has(thread.id)) continue;
+      if (thread.archived && !this.options.archived) continue;
+      if (this.options.since !== null && Math.max(Date.parse(thread.updatedAt),
+        Date.parse(session.updatedAt)) < this.options.since) continue;
+      if (thread.busy || session.busy || session.historyUnavailable) continue;
+      if (session.chatId) link.chatId ??= session.chatId;
       this.mergeTitle(link, thread, session);
       this.mergeWorkspace(link, thread, workspaces.get(thread.id));
-      if (thread.busy || session.busy) continue;
       this.mergeContent(link, thread, session, pair, refresh);
     }
     for (const [repoId, stale] of refresh) {
@@ -584,6 +777,8 @@ class Planner {
     pair: Pair,
     refresh: Map<string, ThreadLink[]>,
   ): void {
+    // Shared sessions have no mirror to publish and may still feed T3's own welcome import.
+    if (link.history && link.kind !== "shared") return;
     const revision = revisionOf(session);
     if (link.orcaSeen === "") link.orcaSeen = revision;
     const orcaMoved = revision !== link.orcaSeen;
@@ -594,6 +789,10 @@ class Planner {
         link.orcaSeen = revision;
         return;
       }
+      if (this.avoidBulk.has(pair.repo!.id)) {
+        this.skip("kept an existing T3 Code import to avoid importing individual harness fragments");
+        return;
+      }
       const stale = refresh.get(pair.repo!.id) ?? [];
       stale.push(link);
       refresh.set(pair.repo!.id, stale);
@@ -602,7 +801,9 @@ class Planner {
     const t3Revision =
       link.kind === "copy" ? (this.files.privateStamp(link.session) ?? "") : thread.updatedAt;
     if (link.t3Seen === "") link.t3Seen = t3Revision;
-    const t3Moved = t3Revision !== link.t3Seen;
+    const upgrade = link.kind === "text" && link.from === "t3" && link.file &&
+      thread.mixed && thread.runs?.length && link.textVersion !== 2;
+    const t3Moved = t3Revision !== link.t3Seen || upgrade;
     if (link.from === "t3") {
       if (!t3Moved || !this.toOrca) return;
       if (orcaMoved || !this.files.untouched(link)) return this.skip(CONTINUED);

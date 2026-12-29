@@ -18,6 +18,7 @@ export interface TextSession {
   title: string;
   model: string | null;
   messages: Message[];
+  preserveTurns?: boolean;
 }
 
 /** The session id a T3 Code thread's text copy always gets, so a second run finds the first. */
@@ -25,15 +26,16 @@ export const textSessionId = (environmentId: string, threadId: string): string =
   stableUuid(`${environmentId}\n${threadId}`);
 
 /** Writes the session to its place, or over the earlier version at `file`. Returns its file. */
-export function writeTextSession(session: TextSession, file?: string): string {
-  const messages = alternate(session.messages);
+export function writeTextSession(session: TextSession, file?: string, createOnly = false): string {
+  const messages = session.preserveTurns ? session.messages : alternate(session.messages);
+  if (messages.length === 0) throw new Error("Cannot write an empty session.");
   const cwd = realPath(session.cwd);
   const { path, lines } =
     session.agent === "claude"
       ? claudeSession(session, messages, cwd)
       : codexSession(session, messages, cwd);
   const target = file ?? path;
-  writeFileAtomic(target, `${lines.map((line) => JSON.stringify(line)).join("\n")}\n`);
+  writeFileAtomic(target, `${lines.map((line) => JSON.stringify(line)).join("\n")}\n`, createOnly);
   return target;
 }
 

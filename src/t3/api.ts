@@ -1,9 +1,14 @@
 import { randomUUID } from "node:crypto";
 
-import type { Message, PullRequest, T3Project, T3Side, T3Thread } from "../model.ts";
+import { conversationKey, orcaAgentOf } from "../agents.ts";
+import type { HarnessRun, Message, PullRequest, T3Project, T3Side, T3Thread, ThreadFork } from "../model.ts";
 import { mapLimit, sha256 } from "../util/misc.ts";
 import { samePath } from "../util/paths.ts";
 import { T3HttpError, type T3Connection } from "./connection.ts";
+import {
+  effortOf, portableMessages, sessionsOf, withAncestors,
+  type ModelSelection, type NativeEntry, type ThreadProjection, type TranscriptItem,
+} from "./history.ts";
 
 const IMPORT_TIMEOUT_MS = 10 * 60_000;
 /** T3 Code takes request bodies up to 1 MiB; this leaves room for the rest of the call. */
@@ -19,7 +24,7 @@ interface ShellThread {
   worktreePath: string | null;
   branch: string | null;
   providerInstanceId: string;
-  modelSelection?: { model?: string };
+  modelSelection?: ModelSelection;
   archivedAt: string | null;
   settledOverride: string | null;
   pinnedAt?: string | null;
@@ -27,7 +32,15 @@ interface ShellThread {
   latestRunId: string | null;
   status: string;
   itemCount?: number;
-  lineage?: { relationshipToParent: string | null };
+  visibleItemCount?: number;
+  lineage?: {
+    relationshipToParent: string | null;
+    parentThreadId?: string | null;
+    rootThreadId?: string | null;
+    sideChat?: boolean;
+    sideChatContextThreadId?: string;
+  };
+  forkedFrom?: { type: string; threadId: string; runId?: string } | null;
   pullRequests?: (PullRequest & { source: string })[];
 }
 
@@ -43,37 +56,49 @@ interface Shell {
   archivedThreads?: ShellThread[];
 }
 
-interface ProviderThread {
-  id: string;
-  driver: string;
-  ownerNodeId: string | null;
-  updatedAt: string;
-  nativeThreadRef: { nativeId: string | null } | null;
-}
-
-interface TranscriptItem {
-  item: {
-    type: string;
-    text?: string;
-    startedAt?: string | null;
-    updatedAt: string;
-    attachments?: { name?: string }[];
-  };
-}
-
 export interface T3Provider {
   instanceId: string;
   driver: string;
   enabled: boolean;
   installed?: boolean;
-  models: { slug: string; isDefault?: boolean | null }[];
+  models: {
+    slug: string;
+    isDefault?: boolean | null;
+    capabilities?: {
+      optionDescriptors?: { id: string; options?: { id: string }[] }[];
+    };
+  }[];
 }
 
 /** What a thread's agent calls it, remembered until the thread changes. */
-export type NativeCache = Record<string, { at: string; driver: string; id: string | null }>;
+export type NativeCache = Record<string, NativeEntry>;
+
+// The root, the immediate parent and the context of a side chat can all differ.
+// Neither a title nor an inherited divider establishes the child's identity.
+export function forkOf(row: Pick<ShellThread, "id" | "lineage" | "forkedFrom">, cache: NativeCache): ThreadFork | undefined {
+  const { lineage, forkedFrom } = row;
+  const parent = lineage?.parentThreadId;
+  if (lineage?.relationshipToParent !== "fork" || !parent || parent === row.id) return;
+  const run = forkedFrom?.type === "run" && forkedFrom.threadId === parent ? forkedFrom.runId : null;
+  // T3 embeds the ordinal in run ids, even when the parent has since been deleted.
+  const ordinal = run && (cache[parent]?.runs?.find((r) => r.id === run)?.ordinal ??
+    Number(/:ordinal:(\d+)$/.exec(run)?.[1]));
+  return {
+    parentThreadId: parent, rootThreadId: lineage.rootThreadId ?? undefined,
+    sideChat: lineage.sideChat === true, sideChatContextThreadId: lineage.sideChatContextThreadId,
+    sourceRunId: run || null,
+    sourceOrdinal: ordinal && Number.isSafeInteger(ordinal) && ordinal > 0 ? ordinal : undefined,
+  };
+}
 
 const threadPath = (threadId: string): string =>
   `/api/orchestration/threads/${encodeURIComponent(threadId)}`;
+
+/** Session identity without the per-run metadata used for rendering. */
+export function nativeOf(projection: ThreadProjection, fallbackDriver: string) {
+  const { driver, id, mixed, conversations } = sessionsOf(projection, fallbackDriver);
+  return { driver, id, mixed, conversations };
+}
 
 export class T3Api {
   readonly connection: T3Connection;
@@ -118,11 +143,29 @@ export class T3Api {
       scratch: this.scratchRoot !== null && samePath(project.workspaceRoot, this.scratchRoot),
     }));
     const rows = [...shell.threads, ...(shell.archivedThreads ?? [])];
-    const threads = await mapLimit(rows, 4, async (row): Promise<T3Thread> => {
+    const titles = new Map(rows.map((row) => [row.id, row.title]));
+    await mapLimit(rows, 4, async (row) => {
       const subagent = row.lineage?.relationshipToParent === "subagent";
       const current = !subagent && row.archivedAt === null;
       const wanted = options.natives === "all" || (options.natives === "current" && current);
-      const native = wanted ? await this.native(row, options.cache) : null;
+      if (wanted) await this.native(row, options.cache, drivers);
+    });
+    // A visible fork may have inherited turns from an archived parent.
+    if (options.natives === "current") {
+      const parents = new Set(rows.flatMap((row) =>
+        row.archivedAt === null && row.lineage?.relationshipToParent !== "subagent"
+          ? options.cache[row.id]?.ancestors?.map((a) => a.threadId) ?? [] : []));
+      await mapLimit(rows.filter((row) => row.archivedAt && parents.has(row.id)), 4,
+        (row) => this.native(row, options.cache, drivers));
+    }
+    const threads = rows.map((row): T3Thread => {
+      const subagent = row.lineage?.relationshipToParent === "subagent";
+      const wanted = options.natives === "all" ||
+        (options.natives === "current" && row.archivedAt === null && !subagent);
+      const entry = wanted ? options.cache[row.id] : undefined;
+      const native = entry && withAncestors(entry, options.cache);
+      const fork = forkOf(row, options.cache);
+      if (fork) fork.parentTitle = titles.get(fork.parentThreadId);
       return {
         id: row.id,
         projectId: row.projectId,
@@ -131,6 +174,8 @@ export class T3Api {
         branch: row.branch,
         driver: native?.driver ?? drivers.get(row.providerInstanceId) ?? row.providerInstanceId,
         model: row.modelSelection?.model ?? null,
+        effort: effortOf(row.modelSelection),
+        runs: native?.runs,
         archived: row.archivedAt !== null,
         settled: row.settledOverride === "settled",
         pinned: Boolean(row.pinnedAt),
@@ -138,9 +183,12 @@ export class T3Api {
         hasRuns: row.latestRunId !== null,
         busy: BUSY.has(row.status),
         subagent,
-        empty: row.itemCount === 0,
+        fork,
+        empty: (row.visibleItemCount ?? row.itemCount) === 0,
         pullRequest: row.pullRequests?.find((pr) => pr.source !== "stack-dismissed") ?? null,
         nativeId: native?.id ?? null,
+        mixed: native?.mixed ?? false,
+        conversations: native?.conversations ?? [],
       };
     });
     const known = new Set(rows.map((row) => row.id));
@@ -148,47 +196,23 @@ export class T3Api {
     return { local: this.connection.local, label: this.connection.label, projects, threads };
   }
 
-  /**
-   * The thread's id at its agent. The thread row does not carry it: its provider thread keeps a
-   * placeholder id from before the agent answered, with the real one beside it.
-   */
-  private async native(row: ShellThread, cache: NativeCache): Promise<NativeCache[string]> {
+  /** The thread's sessions at its agents, which the thread row does not carry. */
+  private async native(row: ShellThread, cache: NativeCache, drivers: Map<string, string>) {
     const cached = cache[row.id];
-    if (cached?.at === row.updatedAt) return cached;
-    const { projection } = await this.connection.get<{
-      projection: {
-        thread: { activeProviderThreadId: string | null };
-        providerThreads: ProviderThread[];
-      };
-    }>(threadPath(row.id));
-    const own = projection.providerThreads
-      .filter((thread) => thread.ownerNodeId === null && thread.nativeThreadRef?.nativeId)
-      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-    const active =
-      own.find((thread) => thread.id === projection.thread.activeProviderThreadId) ?? own[0];
-    const found = {
-      at: row.updatedAt,
-      driver: active?.driver ?? row.providerInstanceId,
-      id: active?.nativeThreadRef?.nativeId ?? null,
-    };
-    if (active) cache[row.id] = found;
-    return found;
+    if (cached?.at === row.updatedAt && cached.runs && cached.id &&
+        !cached.ancestors?.some((a) => !a.fallback)) return;
+    const { projection } = await this.connection.get<{ projection: ThreadProjection }>(
+      threadPath(row.id),
+    );
+    const fallback = drivers.get(row.providerInstanceId) ?? row.providerInstanceId;
+    cache[row.id] = { at: row.updatedAt, ...sessionsOf(projection, fallback, drivers) };
   }
 
-  /** The user's and the agent's words, oldest first. Tool calls and reasoning are left out. */
-  async messages(threadId: string): Promise<Message[]> {
-    const items = await this.transcript(threadId);
-    return items.flatMap(({ item }): Message[] => {
-      if (item.type !== "user_message" && item.type !== "assistant_message") return [];
-      const files = (item.attachments ?? []).map((file) => `[Attachment: ${file.name ?? "file"}]`);
-      const text = [item.text?.trim() ?? "", ...files].filter(Boolean).join("\n");
-      if (text === "") return [];
-      const role = item.type === "user_message" ? "user" : "assistant";
-      return [{ role, text, at: item.startedAt ?? item.updatedAt }];
-    });
+  async messages(threadId: string, runs?: HarnessRun[]): Promise<Message[]> {
+    return portableMessages(await this.transcript(threadId), runs);
   }
 
-  private async transcript(threadId: string): Promise<TranscriptItem[]> {
+  async transcript(threadId: string): Promise<TranscriptItem[]> {
     try {
       const path = `${threadPath(threadId)}/transcript`;
       return (await this.connection.get<{ items: TranscriptItem[] }>(path)).items;
@@ -202,7 +226,10 @@ export class T3Api {
     }>(`${threadPath(threadId)}/bounded`);
     let items = newest.projection.visibleTurnItems;
     let cursor = newest.historyCursor;
+    const seen = new Set<string>();
     while (cursor) {
+      if (seen.has(cursor)) throw new Error("T3 Code repeated a history cursor. Refusing a partial copy.");
+      seen.add(cursor);
       const page: { items: TranscriptItem[]; nextCursor: string | null } =
         await this.connection.get(
           `${threadPath(threadId)}/history?cursor=${encodeURIComponent(cursor)}`,
@@ -250,11 +277,12 @@ export class T3Api {
     const shell = await this.connection.get<Shell>("/api/orchestration/shell");
     const found = new Map<string, ImportedThread>();
     for (const row of shell.threads) {
-      const match = /^import:.+:([^:]+)$/.exec(row.id);
+      const match = /^import:([^:]+):(.+)$/.exec(row.id);
       if (!match) continue;
+      const agent = orcaAgentOf(match[1]!) ?? match[1]!;
       const settled = row.settledOverride === "settled";
       const used = row.latestRunId !== null || BUSY.has(row.status);
-      found.set(match[1]!, { id: row.id, title: row.title, settled, used });
+      found.set(conversationKey(agent, match[2]!), { id: row.id, title: row.title, settled, used });
     }
     return found;
   }
@@ -266,6 +294,7 @@ export class T3Api {
     title: string;
     instanceId: string;
     model: string;
+    options?: { id: string; value: string }[];
     worktreePath: string | null;
     branch: string | null;
     messages: Message[];
@@ -275,7 +304,7 @@ export class T3Api {
       source: input.source,
       projectId: input.projectId,
       title: input.title.trim().slice(0, 500) || "Imported from Orca",
-      modelSelection: { instanceId: input.instanceId, model: input.model },
+      modelSelection: { instanceId: input.instanceId, model: input.model, options: input.options },
       runtimeMode: "approval-required",
       ...(input.worktreePath ? { worktreePath: input.worktreePath } : {}),
       ...(input.branch ? { branch: input.branch } : {}),
@@ -312,10 +341,22 @@ export class T3Api {
     });
   }
 
-  async hasRuns(threadId: string): Promise<boolean> {
+  /** A transcript can take many requests to read. Publish only the idle revision we planned. */
+  async assertUnchanged(threads: Pick<T3Thread, "id" | "updatedAt">[]): Promise<void> {
+    const shell = await this.connection.get<Shell>("/api/orchestration/shell");
+    const current = new Map([...shell.threads, ...(shell.archivedThreads ?? [])].map((r) => [r.id, r]));
+    for (const { id, updatedAt } of threads) {
+      const row = current.get(id);
+      if (!row || BUSY.has(row.status) || row.updatedAt !== updatedAt) {
+        throw new Error("A T3 Code thread changed during migration. Retry when it is idle.");
+      }
+    }
+  }
+
+  async isUnused(threadId: string): Promise<boolean> {
     const { threads } = await this.connection.get<Shell>("/api/orchestration/shell");
     const row = threads.find((thread) => thread.id === threadId);
-    return row !== undefined && (row.latestRunId !== null || BUSY.has(row.status));
+    return row !== undefined && !row.archivedAt && row.latestRunId === null && !BUSY.has(row.status);
   }
 
   /** Deletes a thread. Only ever called for one this tool made and no turn ran in. */

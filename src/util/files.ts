@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   closeSync,
+  linkSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -28,12 +29,16 @@ export function readJson<T>(path: string): T | null {
 }
 
 /** Replaces the file in one step, readable by this user only. */
-export function writeFileAtomic(path: string, content: string): void {
+export function writeFileAtomic(path: string, content: string | Buffer, createOnly = false): void {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const temporary = `${path}.${process.pid}-${randomUUID().slice(0, 8)}.tmp`;
   try {
     writeFileSync(temporary, content, { mode: 0o600, flag: "wx" });
-    renameSync(temporary, path);
+    if (createOnly) {
+      // Publish an already complete file without clobbering a session the agent just created.
+      linkSync(temporary, path);
+      rmSync(temporary);
+    } else renameSync(temporary, path);
   } catch (error) {
     rmSync(temporary, { force: true });
     throw error;

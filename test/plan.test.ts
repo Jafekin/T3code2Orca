@@ -53,6 +53,8 @@ const thread = (over: Partial<T3Thread> = {}): T3Thread => ({
   empty: false,
   pullRequest: null,
   nativeId: "native",
+  mixed: false,
+  conversations: [],
   ...over,
 });
 
@@ -148,6 +150,7 @@ function plan(world: World) {
       untouched: () => true,
       textId: (id) => `text-${id}`,
       importedId: (entry) => `imported-${entry.id}`,
+      chatBlocker: () => null,
       ...world.files,
     },
   );
@@ -311,11 +314,83 @@ describe("T3 Code threads", () => {
     const later = add({}, { orca: { sessions: [session()] }, ...never });
     only(later.steps, "orca.addThread");
   });
+
+  test("stay in the history while Orca refuses chats of their agent", () => {
+    const chatBlocker = (agent: string) => (agent === "antigravity" ? "agy uses an API key" : null);
+    const files = { privateStamp: () => "1", chatBlocker };
+    const first = only(add({ driver: "antigravity" }, { files }).steps, "orca.addThread");
+    assert.deepEqual([first.kind, first.open], ["copy", false]);
+    const copied = {
+      orca: { sessions: [session({ agent: "antigravity" })] },
+      links: { threads: [link({ agent: "antigravity", kind: "copy", opened: undefined })] },
+    };
+    const refused = add({ driver: "antigravity" }, { ...copied, files });
+    assert.deepEqual(refused.steps, []);
+    assert.deepEqual(refused.skipped, ["chat not opened in Orca: agy uses an API key"]);
+    const fixed = add({ driver: "antigravity" }, copied);
+    assert.equal(only(fixed.steps, "orca.addThread").open, true);
+  });
+
+  describe("that switched agents", () => {
+    const mixed = (driver: string, over: Partial<T3Thread> = {}): Partial<T3Thread> => ({
+      driver,
+      mixed: true,
+      conversations: [
+        { driver: "pi", nativeId: "before" },
+        { driver, nativeId: "native" },
+      ],
+      ...over,
+    });
+
+    test("go as text, since only T3 Code has all of their turns", () => {
+      const sessions = [session(), session({ agent: "pi", id: "before" })];
+      const step = only(add(mixed("claudeAgent"), { orca: { sessions } }).steps, "orca.addThread");
+      const { kind, agent, session: id, listed, replaces } = step;
+      assert.deepEqual(
+        { kind, agent, id, listed, replaces },
+        { kind: "text", agent: "claude", id: "text-t", listed: false, replaces: null },
+      );
+      // An Antigravity session is not copied, and Claude continues the text.
+      const files = { privateStamp: () => "1" };
+      const antigravity = only(add(mixed("antigravity"), { files }).steps, "orca.addThread");
+      assert.deepEqual([antigravity.kind, antigravity.agent], ["text", "claude"]);
+    });
+
+    test("replace a copy made before, as long as it is not a chat", () => {
+      const old = link({ agent: "antigravity", kind: "copy", opened: undefined, written: "w" });
+      const world = { orca: { sessions: [session({ agent: "antigravity" })] } };
+      const before = { ...world, links: { threads: [old] } };
+      const step = only(add(mixed("antigravity"), before).steps, "orca.addThread");
+      assert.deepEqual([step.kind, step.session, step.replaces], ["text", "text-t", old]);
+      // A finished thread's copy in the history is replaced the same way.
+      const settled = add(mixed("antigravity", { settled: true }), before);
+      assert.equal(only(settled.steps, "orca.addThread").open, false);
+      // A chat stays as it is.
+      const chat = { orca: { sessions: [session({ chatId: "c" })] }, links: { threads: [link()] } };
+      assert.deepEqual(add(mixed("claudeAgent"), chat).steps, []);
+      // So does a text copy.
+      const text = link({ kind: "text", session: "text-t", opened: undefined });
+      const copied = { orca: { sessions: [session({ id: "text-t" })] }, links: { threads: [text] } };
+      const again = only(add(mixed("claudeAgent"), copied).steps, "orca.addThread");
+      assert.deepEqual([again.listed, again.replaces], [true, null]);
+    });
+  });
 });
 
 describe("Orca's conversations", () => {
   const add = (over: Partial<OrcaSession>, world: World = {}) =>
     plan({ ...world, orca: { sessions: [session(over)], ...world.orca } });
+
+  test("that a T3 Code thread switched away from are not imported", () => {
+    const conversations = [
+      { driver: "codex", nativeId: "before" },
+      { driver: "claudeAgent", nativeId: "native" },
+    ];
+    const threads = [thread({ mixed: true, conversations })];
+    const sessions = [session({ agent: "codex", id: "before" })];
+    const { steps } = plan({ t3: { threads }, orca: { sessions }, to: ["orca-to-t3"] });
+    assert.deepEqual(steps, []);
+  });
 
   test("of Claude, Codex and Pi go through T3 Code's own import", () => {
     const { sessions, extra } = only(add({}).steps, "t3.importRecent");
@@ -408,6 +483,10 @@ describe("linked conversations", () => {
   test("news in a shared session update what T3 Code imported", () => {
     const { steps } = both({ hasRuns: false }, { messageCount: 4 });
     assert.equal(only(steps, "t3.importRecent").refresh.length, 1);
+    const shared = both({ hasRuns: false }, { messageCount: 4 }, {
+      history: { chatId: "c", seen: daysAgo(1), cursor: { epoch: "e", sequence: 2 } },
+    }, { to: ["orca-to-t3"] });
+    assert.equal(only(shared.steps, "t3.importRecent").refresh.length, 1);
     const continued = both({ hasRuns: true }, { messageCount: 4 });
     assert.deepEqual(continued.steps, [], "T3 Code reads the session itself when it goes on");
   });
@@ -505,4 +584,187 @@ test("finds links again that an earlier run made", () => {
       ["imported-old", "old", "text", "orca"],
     ],
   );
+});
+
+describe("per-chat native history", () => {
+  const options = { nativeHistory: true };
+  const to: Direction[] = ["t3-to-orca"];
+  const runs = ["codex", "claudeAgent"].map((driver, i) => ({
+    id: "run" + i, driver, instanceId: driver, ordinal: i + 1, session: i,
+    model: "model" + i, effort: "high", status: "completed",
+  }));
+  const mixed = thread({ runs, mixed: true,
+    conversations: [{ driver: "codex", nativeId: "before" }, { driver: "claudeAgent", nativeId: "native" }] });
+  const history = { chatId: "chat", seen: "", cursor: { epoch: "e", sequence: 2 } };
+
+  test("link an unchanged side chat once its busy parent arrives, in either shell order", () => {
+    const fork = { parentThreadId: "main", sideChat: true, sourceRunId: "turn", sourceOrdinal: 1 };
+    const parent = thread({ id: "main", nativeId: "other", runs, title: "Parent" });
+    const child = { ...mixed, fork };
+    const pending = link({ chatId: "chat", history: { ...history, seen: child.updatedAt },
+      fork: { ...fork, chatId: "chat", workspaceId: "w", childBoundary: { kind: "start" }, inheritedMessages: 0 } });
+    const sessions = [session({ chatId: "chat", journalRevision: "e:2" }), session({ id: "other" })];
+    const withThreads = (threads: T3Thread[], saved: ThreadLink = pending) =>
+      plan({ options, to, t3: { threads }, orca: { sessions }, links: { threads: [structuredClone(saved)] } });
+    assert.deepEqual(withThreads([child]).steps, []);
+    assert.deepEqual(withThreads([child, { ...parent, busy: true }]).steps, []);
+    for (const threads of [[parent, child], [child, parent]]) {
+      const { steps } = withThreads(threads);
+      assert.deepEqual(does(steps), ["orca.addThread", "orca.history", "orca.history"]);
+      const last = steps.at(-1);
+      assert.ok(last?.do === "orca.history");
+      assert.equal(last.thread.id, "t");
+    }
+    const backfill = withThreads([child], { ...pending, fork: undefined });
+    only(backfill.steps, "orca.history");
+    const continued = withThreads([child], { ...pending, fork: undefined,
+      history: { ...history, cursor: { epoch: "changed", sequence: 2 } } });
+    assert.deepEqual(continued.steps, []);
+  });
+
+  test("an already paired side chat stays closed when no history changed", () => {
+    const fork = { parentThreadId: "parent", sideChat: true, sourceRunId: null };
+    const child = link({ chatId: "chat", history: { ...history, seen: mixed.updatedAt },
+      fork: { ...fork, chatId: "chat", workspaceId: "w", parentChatId: "other",
+        childBoundary: { kind: "start" }, inheritedMessages: 0 } });
+    const parent = link({ t3: "parent", chatId: "other", session: "other",
+      history: { ...history, chatId: "other", seen: mixed.updatedAt } });
+    const sessions = [session({ chatId: "chat" }), session({ id: "other", chatId: "other" })];
+    const result = plan({ options, to, t3: { threads: [{ ...mixed, fork }] }, orca: { sessions },
+      links: { threads: [child, parent] } });
+    assert.deepEqual(result.steps, []);
+  });
+
+  test("one resumable chat carries the whole thread, even in closed Session History", () => {
+    for (const settled of [true, false]) {
+      const t3 = { threads: [{ ...mixed, settled }] };
+      const orca = { sessions: [session(), session({ agent: "codex", id: "before" })] };
+      const { steps, links } = plan({ to, t3, orca, options });
+      assert.deepEqual(does(steps), ["orca.addThread", "orca.history"]);
+      const add = steps[0]!;
+      assert.ok(add.do === "orca.addThread");
+      assert.deepEqual([add.open, add.nativeHistory, add.agent, add.kind], [!settled, true, "claude", "shared"]);
+      assert.equal(links.threads.length, 1);
+      assert.equal(links.threads[0]?.session, "native");
+    }
+  });
+
+  test("recover a welcome import with no T3 runs and look up only its selected Codex file", () => {
+    const imported = thread({ id: "import:codex:native", hasRuns: false, runs: [], driver: "codex" });
+    const orca = { sessions: [session({ agent: "codex" })] };
+    const { steps, links } = plan({ to, t3: { threads: [imported] }, orca, options });
+    assert.deepEqual(does(steps), ["orca.addThread", "orca.history"]);
+    assert.equal(links.threads[0]?.from, "t3");
+    assert.equal(links.threads[0]?.sourceFile, orca.sessions[0]!.file);
+  });
+
+  test("retry an interrupted write without opening a tab again or touching a used chat", () => {
+    const pending = (change: Partial<OrcaSession>, over: Partial<T3Thread> = {}, seen = "") =>
+      plan({ options, to, t3: { threads: [{ ...mixed, ...over }] },
+        orca: { sessions: [session({ chatId: "chat", journalRevision: "e:2", ...change })] },
+        links: { threads: [link({ chatId: "chat", history: { ...history, seen } })] } });
+    only(pending({}).steps, "orca.history");
+    assert.deepEqual(pending({}, {}, mixed.updatedAt).steps, []);
+    for (const change of [{ chatId: "elsewhere" }, { busy: true }, { journalRevision: "e:3" },
+      { journalRevision: "changed:2" }, { historyUnavailable: true }]) {
+      assert.deepEqual(pending(change).steps, []);
+    }
+    assert.deepEqual(pending({}, { busy: true }).steps, []);
+    assert.deepEqual(pending({}, { driver: "codex", nativeId: "before", title: "Changed" }).steps, []);
+  });
+
+  test("a pre-existing native chat is left alone, including after the tool loses its links", () => {
+    const orca = { sessions: [session({ chatId: "held" })] };
+    const result = plan({ to, t3: { threads: [mixed] }, orca, options });
+    assert.deepEqual(result.steps, []);
+    assert.match(result.skipped[0]!, /already belongs/);
+  });
+
+  test("a copied session and its journal advance in one offline job, never in a portable sync", () => {
+    const agy = "antigravity";
+    const current = thread({ driver: agy, runs: [{ ...runs[0]!, driver: agy, completedAt: daysAgo(1) }] });
+    const replan = (nativeHistory: boolean, untouched = true, stamp: string | null = "new") => plan({
+      options: { nativeHistory }, to: nativeHistory ? to : undefined,
+      t3: { threads: [current] },
+      orca: { sessions: [session({ agent: agy, chatId: "chat", journalRevision: "e:2" })] },
+      links: { threads: [link({ kind: "copy", agent: agy, written: "owned", t3Seen: "old",
+        chatId: "chat", history: { ...history, seen: current.updatedAt } })] },
+      files: { privateStamp: () => stamp, untouched: () => untouched },
+    });
+    const normal = replan(false);
+    assert.deepEqual(normal.steps, []);
+    assert.match(normal.skipped[0]!, /--native-history/);
+    assert.deepEqual(replan(true, false).steps, []);
+    assert.deepEqual(replan(true, true, null).steps, []);
+    assert.deepEqual(replan(true, true, "old").steps, []);
+    const update = only(replan(true).steps, "orca.history");
+    assert.equal(update.refreshPath, "/code/app");
+  });
+
+  test("the Pi path and its UUID keep one chat, even when it is a relocated copy", () => {
+    const id = "11111111-2222-3333-4444-555555555555";
+    const saved = link({ agent: "pi", session: id, kind: "relocated", chatId: "chat", history,
+      file: "/owned", written: "stamp" });
+    const orca = { sessions: [session({ agent: "pi", id: "/new/time_" + id + ".jsonl", chatId: "chat" })] };
+    const t3 = { threads: [thread({ driver: "pi", runs, nativeId: "/old/original" })] };
+    const { steps } = plan({ options, to, t3, orca, links: { threads: [saved] } });
+    only(steps, "orca.history");
+    assert.equal(saved.kind, "relocated");
+    assert.equal(saved.written, "stamp");
+    assert.equal(saved.history, history);
+  });
+
+  test("a mapped Pi directory gets its own copy, ordinary sessions keep their id", () => {
+    const old = "/old/app";
+    const map = new PathMap([{ t3: old, orca: "/code/app" }], true);
+    const t3 = { projects: [project({ root: old })], threads: [thread({ driver: "pi", runs })] };
+    const orca = { agents: ["pi"], sessions: [session({ agent: "pi", cwd: old })] };
+    const { steps } = plan({ t3, orca, map, to, options });
+    const add = steps[0]!;
+    assert.ok(add.do === "orca.addThread");
+    assert.equal(add.kind, "relocated");
+    assert.equal(add.path, "/code/app");
+    assert.equal(add.sourceFile, orca.sessions[0]!.file);
+    assert.notEqual(add.session, "native");
+  });
+});
+
+describe("multi-harness Orca imports", () => {
+  const to: Direction[] = ["orca-to-t3"];
+  const changed = session({ agent: "codex", id: "new", chatId: "chat", aliases: ["claude:old"],
+    switches: [{ fromAgent: "claude", toAgent: "codex", toModel: "test" }], journalRevision: "e:4" });
+
+  test("do not import other handles, or let a project scan bring the partial files back", () => {
+    const sessions = [changed, session({ id: "old" }), session({ id: "another" })];
+    const { steps } = plan({ to, orca: { sessions } });
+    assert.deepEqual(does(steps), ["t3.addThread", "t3.addThread"]);
+    assert.deepEqual(steps.map((s) => s.do === "t3.addThread" && s.session.id), ["new", "another"]);
+  });
+
+  test("a changed chat id association updates its existing copy and reserves the old handle", () => {
+    const saved = link({ kind: "text", from: "orca", chatId: "chat", session: "old" });
+    const t3 = { threads: [thread({ hasRuns: false, nativeId: null })] };
+    const orca = { sessions: [changed, session({ id: "old" })] };
+    const { steps } = plan({ to, t3, orca, links: { threads: [saved] } });
+    const add = only(steps, "t3.addThread");
+    assert.equal(add.replaces, saved);
+    assert.equal(saved.session, "new");
+    assert.deepEqual(saved.aliases, ["claude:old"]);
+  });
+
+  test("an unreadable journal cannot be substituted with only the final provider file", () => {
+    const sessions = [session({ chatId: "chat", historyUnavailable: true }), session({ id: "other" })];
+    const { steps, skipped } = plan({ to, orca: { sessions } });
+    assert.equal(only(steps, "t3.addThread").session.id, "other");
+    assert.match(skipped[0]!, /could not be read completely/);
+  });
+});
+
+test("other messages next to a T3 mixed session cannot trigger a scan of earlier providers", () => {
+  const t3 = { threads: [thread({ mixed: true, conversations: [
+    { driver: "codex", nativeId: "previous" }, { driver: "claudeAgent", nativeId: "native" },
+  ] })] };
+  const orca = { sessions: [session(), session({ agent: "codex", id: "previous" }), session({ id: "other" })] };
+  const { steps } = plan({ to: ["orca-to-t3"], orca, t3 });
+  assert.equal(only(steps, "t3.addThread").session.id, "other");
 });

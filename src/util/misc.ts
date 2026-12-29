@@ -25,7 +25,8 @@ export const sleep = (ms: number, signal?: AbortSignal): Promise<void> =>
     signal?.addEventListener("abort", done, { once: true });
   });
 
-export const sha256 = (text: string): string => createHash("sha256").update(text).digest("hex");
+export const sha256 = (input: string | Uint8Array): string =>
+  createHash("sha256").update(input).digest("hex");
 
 /** The same UUID for the same name, so writing a copy twice lands on one session. */
 export function stableUuid(name: string): string {
