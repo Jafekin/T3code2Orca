@@ -22,6 +22,12 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
         node: [22, 24]
+        # Hosted macOS machines are scarce: a job can wait 15 minutes for one and be cancelled
+        # (actions/runner-images#15291). One Node version there halves the waiting; the other
+        # systems cover both. rerun-unstarted.yml retries jobs that never got a machine.
+        exclude:
+          - os: macos-latest
+            node: 22
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
