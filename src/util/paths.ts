@@ -1,4 +1,4 @@
-import { realpathSync } from "node:fs";
+import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -103,20 +103,121 @@ export function toolHome(): string {
 export const t3BaseDir = (explicit?: string): string =>
   expandHome(explicit ?? env("T3CODE_HOME") ?? join(homedir(), ".t3"));
 
-/** Every folder a running Orca may use: the desktop app's, then the headless server's. */
-export function orcaDataDirs(explicit?: string): string[] {
-  if (explicit) return [expandHome(explicit)];
-  const fromEnv = env("ORCA_USER_DATA_PATH") ?? env("ORCA_USER_DATA");
-  if (fromEnv) return [expandHome(fromEnv)];
-  const home = homedir();
-  const app =
-    process.platform === "darwin"
-      ? join(home, "Library", "Application Support", "orca")
-      : process.platform === "win32"
-        ? join(env("APPDATA") ?? join(home, "AppData", "Roaming"), "orca")
-        : join(env("XDG_CONFIG_HOME") ?? join(home, ".config"), "orca");
-  const xdgData = env("XDG_DATA_HOME");
-  return [app, ...(xdgData ? [join(xdgData, "Orca")] : []), join(home, ".orca")];
+const ORCA_PROFILE_MARKERS = [
+  "orca-runtime.json",
+  "agent-session-domain.db",
+  "profiles",
+  "orca-profile-index.json",
+  "host-installation.json",
+];
+
+function isDirectoryPath(path: string): boolean {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function hasAnyMarker(dir: string, markers: readonly string[]): boolean {
+  return markers.some((name) => existsSync(join(dir, name)));
+}
+
+function orcaHostDirs(home: string): string[] {
+  const hostsRoot = join(home, ".orca", "hosts");
+  if (!isDirectoryPath(hostsRoot)) return [];
+  try {
+    return readdirSync(hostsRoot)
+      .sort()
+      .map((entry) => join(hostsRoot, entry))
+      .filter((dir) => isDirectoryPath(dir) && hasAnyMarker(dir, ORCA_PROFILE_MARKERS));
+  } catch {
+    return [];
+  }
+}
+
+function uniquePaths(paths: readonly string[], platform: NodeJS.Platform): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const path of paths) {
+    const key = pathKey(path, platform);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(path);
+  }
+  return result;
+}
+
+export interface OrcaDirEnv {
+  platform?: NodeJS.Platform;
+  home?: string;
+  env?: NodeJS.ProcessEnv;
+}
+
+/** Every folder a running Orca may use: the desktop app's, XDG data, headless server's, and hosts. */
+export function orcaDataDirs(explicit?: string, options: OrcaDirEnv = {}): string[] {
+  const platform = options.platform ?? process.platform;
+  const home = options.home ?? homedir();
+  const vars = options.env ?? process.env;
+  const readEnv = (name: string): string | undefined => vars[name]?.trim() || undefined;
+  const expand = (path: string): string =>
+    path === "~" ? home : /^~[\\/]/.test(path) ? join(home, path.slice(2)) : path;
+
+  if (explicit) return [expand(explicit)];
+  const fromEnv = readEnv("ORCA_USER_DATA_PATH") ?? readEnv("ORCA_USER_DATA");
+  if (fromEnv) return [expand(fromEnv)];
+
+  const candidates: string[] = [];
+  if (platform === "darwin") {
+    candidates.push(join(home, "Library", "Application Support", "orca"));
+  } else if (platform === "win32") {
+    candidates.push(join(readEnv("APPDATA") ?? join(home, "AppData", "Roaming"), "orca"));
+    const xdgData = readEnv("XDG_DATA_HOME");
+    if (xdgData) candidates.push(join(expand(xdgData), "Orca"));
+  } else {
+    const xdgConfig = readEnv("XDG_CONFIG_HOME");
+    const xdgData = readEnv("XDG_DATA_HOME");
+    candidates.push(join(xdgConfig ? expand(xdgConfig) : join(home, ".config"), "orca"));
+    candidates.push(join(xdgData ? expand(xdgData) : join(home, ".local", "share"), "Orca"));
+  }
+  candidates.push(join(home, ".orca"));
+  candidates.push(...orcaHostDirs(home));
+  return uniquePaths(candidates, platform);
+}
+
+/**
+ * Picks the concrete Orca data folder to target (e.g. for `--native-history`), instead of
+ * blindly selecting `orcaDataDirs()[0]`. Prefers a directory with a live runtime or existing
+ * Orca database/profile data over an empty default path.
+ */
+export function resolveOrcaDataDir(explicit?: string, options: OrcaDirEnv = {}): string {
+  const dirs = orcaDataDirs(explicit, options);
+  if (dirs.length <= 1) return dirs[0]!;
+  const platform = options.platform ?? process.platform;
+  const home = options.home ?? homedir();
+
+  // 1. Live runtime or active lock.
+  const active = dirs.find(
+    (dir) => existsSync(join(dir, "orca-runtime.json")) || existsSync(join(dir, "orcad.lock")),
+  );
+  if (active) return active;
+  // 2. Existing session journal database.
+  const withDb = dirs.find((dir) => existsSync(join(dir, "agent-session-domain.db")));
+  if (withDb) return withDb;
+  // 3. Existing Orca profile metadata.
+  const withProfile = dirs.find((dir) =>
+    hasAnyMarker(dir, ["profiles", "orca-profile-index.json", "host-installation.json"]),
+  );
+  if (withProfile) return withProfile;
+  // 4. Existing directory.
+  const existing = dirs.find((dir) => isDirectoryPath(dir));
+  if (existing) return existing;
+  // 5. Fallback: on Linux headless setups default to ~/.orca if none exists yet.
+  if (platform === "linux") {
+    const headless = dirs.find((dir) => samePath(dir, join(home, ".orca"), platform));
+    if (headless) return headless;
+  }
+  return dirs[0]!;
 }
 
 export const claudeHome = (): string =>
@@ -125,4 +226,14 @@ export const claudeHome = (): string =>
 export const codexHome = (): string => expandHome(env("CODEX_HOME") ?? join(homedir(), ".codex"));
 
 /** The `agy` CLI's own store, the one Orca lists and adopts conversations from. */
-export const antigravityHome = (): string => join(homedir(), ".gemini", "antigravity-cli");
+export function antigravityHome(options: { env?: NodeJS.ProcessEnv; home?: string } = {}): string {
+  const vars = options.env ?? process.env;
+  const home = options.home ?? homedir();
+  const expand = (path: string): string =>
+    path === "~" ? home : /^~[\\/]/.test(path) ? join(home, path.slice(2)) : path;
+  const appData = vars["ANTIGRAVITY_APP_DATA_DIR"]?.trim();
+  if (appData) return expand(appData);
+  const geminiHome = vars["GEMINI_HOME"]?.trim();
+  if (geminiHome) return join(expand(geminiHome), "antigravity-cli");
+  return join(home, ".gemini", "antigravity-cli");
+}

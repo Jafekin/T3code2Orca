@@ -117,6 +117,31 @@ export async function applyPlan(
   return { applied, failed };
 }
 
+const UNOPENABLE_REFUSAL_REASONS = new Set([
+  "notSignedIn",
+  "cliMissing",
+  "hostUnsupported",
+  "agentCommandNotRunnable",
+]);
+
+function isAgentUnopenableError(error: unknown): boolean {
+  if (error instanceof ChatRefused && UNOPENABLE_REFUSAL_REASONS.has(error.reason)) return true;
+  if (!(error instanceof Error)) return false;
+  return (
+    error.name === "AgentModelCatalogUnavailableError" ||
+    /AgentModelCatalogUnavailableError|model catalog unavailable|the agent is not signed in|the agent CLI is not installed|agent Command setting is not a runnable program/i.test(
+      error.message,
+    )
+  );
+}
+
+function isOptionOrCatalogError(error: unknown): boolean {
+  if (error instanceof ChatRefused && (error.reason === "optionRejected" || error.reason === "pickUnavailable")) {
+    return true;
+  }
+  return isAgentUnopenableError(error);
+}
+
 type Note = (text: string) => void;
 
 class Run {
@@ -144,6 +169,7 @@ class Run {
       case "orca.addRepo": {
         const repoId = await this.orca.addRepo(step.path, step.name, step.git);
         this.pair(step.project.id, repoId, step.project.title);
+        if (step.warning) note(step.warning);
         return;
       }
       case "orca.renameRepo":
@@ -214,45 +240,71 @@ class Run {
     const { thread, path, agent, session, kind } = step;
     const repoId = this.repoOf.get(step.project.id);
     if (!repoId) throw new Error("Its project is not in Orca.");
-    const linked = (entry: ThreadLink) => entry.t3 === thread.id && entry !== step.replaces;
-    let link = this.links.threads.find(linked);
-    if (!link) {
-      link = {
-        t3: thread.id,
-        agent,
-        session,
-        kind,
-        from: "t3",
-        ...(step.sourceFile ? { sourceFile: step.sourceFile } : {}),
-        title: null,
-        pinned: null,
-        pullRequest: null,
-        t3Seen: "",
-        orcaSeen: "",
-      };
-      if (!step.listed) await this.write(link, thread, path);
-      if (step.replaces) this.retire(step.replaces, note);
-      this.links.threads.push(link);
-    }
     const workspace = await this.workspaceFor(repoId, path, step.worktree !== null);
-    if (step.worktree === "own" && !workspace.main) await this.dressUp(workspace, thread, link);
+    const linked = (entry: ThreadLink) => entry.t3 === thread.id && entry !== step.replaces;
+    const existing = this.links.threads.find(linked);
+    const isNew = !existing;
+    const link: ThreadLink = existing ?? {
+      t3: thread.id,
+      agent,
+      session,
+      kind,
+      from: "t3",
+      ...(step.sourceFile ? { sourceFile: step.sourceFile } : {}),
+      title: null,
+      pinned: null,
+      pullRequest: null,
+      t3Seen: "",
+      orcaSeen: "",
+    };
+    const commitLink = () => {
+      if (!isNew) return;
+      if (step.replaces) this.retire(step.replaces, note);
+      if (!this.links.threads.includes(link)) this.links.threads.push(link);
+    };
+
+    if (isNew && !step.listed) await this.write(link, thread, path);
     if (!step.open && !step.nativeHistory) {
+      if (step.worktree === "own" && !workspace.main) await this.dressUp(workspace, thread, link);
       link.title ??= thread.title;
+      commitLink();
       return;
     }
+
     const open = { workspaceId: workspace.id, agent, session };
     const options = t3DriverOf(agent) === thread.driver && thread.model
       ? { model: thread.model, ...(thread.effort ? { effort: thread.effort } : {}) }
       : undefined;
-    const chat = await this.orca.createChat({ ...open, options }).catch((error: unknown) => {
-      if (!options || !(error instanceof ChatRefused) || error.reason !== "optionRejected") throw error;
-      note("Orca could not use this model selection. Its own default was kept.");
-      return this.orca.createChat(open);
-    });
+    let chat: Awaited<ReturnType<OrcaApi["createChat"]>>;
+    try {
+      chat = await this.orca.createChat({ ...open, options }).catch((error: unknown) => {
+        if (!options || !isOptionOrCatalogError(error)) throw error;
+        note("Orca could not use this model selection. Its own default was kept.");
+        return this.orca.createChat(open);
+      });
+    } catch (error) {
+      // If the agent cannot open chats (e.g. agy not signed in / model catalog unavailable)
+      // and we only needed a portable chat tab, keep a clean Session History link instead of
+      // failing the entire migration or persisting a half-committed `title: null` link.
+      if (!step.nativeHistory && isAgentUnopenableError(error)) {
+        if (step.worktree === "own" && !workspace.main) await this.dressUp(workspace, thread, link);
+        link.title ??= thread.title;
+        commitLink();
+        note(`Chat was not opened in Orca (${errorMessage(error)}); kept in Session History.`);
+        return;
+      }
+      // On any fatal error (or native-history failure where a chat is required), never persist
+      // a newly created half-committed link with `title: null`.
+      throw error;
+    }
+
+    if (step.worktree === "own" && !workspace.main) await this.dressUp(workspace, thread, link);
     const chatId = chat.id;
     link.opened = true;
     link.chatId = chatId;
     if (chat.existing) {
+      link.title ??= thread.title;
+      commitLink();
       note("Orca already owns this chat. Kept its name, history and open state.");
       return;
     }
@@ -265,6 +317,7 @@ class Run {
       note(`its title was not carried over: ${errorMessage(error)}`);
     });
     link.title = thread.title;
+    commitLink();
     if (!step.open && chat.cursor) await this.orca.closeChat(chatId);
   }
 

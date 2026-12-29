@@ -3,20 +3,16 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import {
-  constants, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync,
-  realpathSync, rmSync, symlinkSync,
+  accessSync, constants, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync,
+  readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync,
 } from "node:fs";
-import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 
 import { readJson } from "../util/files.ts";
 import { sleep, UserError } from "../util/misc.ts";
-import { orcaDataDirs } from "../util/paths.ts";
+import { resolveOrcaDataDir } from "../util/paths.ts";
 import { requireNativeWriter, requireStopped } from "./native.ts";
-
-const CONTENTS = "/Applications/Orca.app/Contents";
-const TEMPLATE = join(CONTENTS, "Resources/orcad-template");
-const RUNNER = join(CONTENTS, "Helpers/Orca Agents.app/Contents/MacOS/Orca Agents");
 
 // orcad may install hooks or trust repository folders during startup, including on a dry run.
 // Keep the runtime and all its children from writing to agent homes, repositories or T3 Code.
@@ -26,22 +22,153 @@ const PROFILE = `(version 1)
 (deny file-write*)
 (allow file-write* (subpath (param "PROFILE")) (subpath (param "RUNTIME")) (subpath "/dev"))`;
 
+export interface ManagedLaunchSpec {
+  command: string;
+  args: string[];
+  templateDir: string;
+  providerExec: string | null;
+  sandboxed: boolean;
+}
+
+function isRunnableFile(path: string): boolean {
+  try {
+    if (!statSync(path).isFile()) return false;
+    if (process.platform !== "win32") accessSync(path, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Finds the Node binary shipped beside a headless Linux `orcad` install, or falls back to `node`. */
+function findBundledNode(templateDir: string, fallbackNode = process.execPath): string {
+  // 1. `.runtime-node` marker written by Orca's headless server installer.
+  const marker = join(templateDir, ".runtime-node");
+  if (existsSync(marker)) {
+    try {
+      const target = readFileSync(marker, "utf8").trim();
+      if (target) {
+        const candidate = isAbsolute(target) ? target : resolve(templateDir, target);
+        if (isRunnableFile(candidate)) return candidate;
+      }
+    } catch {
+      // Fall through.
+    }
+  }
+  // 2. Sibling `runtimes/node-*/bin/node` or local `bin/node` / `node`.
+  for (const direct of [join(templateDir, "bin", "node"), join(templateDir, "node")]) {
+    if (isRunnableFile(direct)) return direct;
+  }
+  const runtimes = join(templateDir, "..", "runtimes");
+  if (existsSync(runtimes)) {
+    try {
+      const dirs = readdirSync(runtimes)
+        .filter((name) => name.startsWith("node-"))
+        .sort()
+        .reverse();
+      for (const dir of dirs) {
+        const candidate = join(runtimes, dir, "bin", "node");
+        if (isRunnableFile(candidate)) return candidate;
+      }
+    } catch {
+      // Fall through.
+    }
+  }
+  return fallbackNode;
+}
+
+function findProviderExec(templateDir: string, contentsDir: string | null): string | null {
+  const candidates = [
+    ...(contentsDir ? [join(contentsDir, "MacOS", "orca-provider-exec")] : []),
+    join(templateDir, "bin", "orca-provider-exec"),
+    join(templateDir, "orca-provider-exec"),
+    join(templateDir, "..", "bin", "orca-provider-exec"),
+    join(templateDir, "..", "MacOS", "orca-provider-exec"),
+  ];
+  return candidates.find((candidate) => isRunnableFile(candidate)) ?? null;
+}
+
+/**
+ * Computes the command and arguments to launch a private short-lived `orcad` instance.
+ * Preserves macOS `sandbox-exec` + `Orca Agents.app` when present, and uses direct Node
+ * execution on Linux (and headless environments without macOS app helpers).
+ */
+export function resolveManagedLaunch(input: {
+  templateDir: string;
+  profileDir: string;
+  runtimeDir: string;
+  platform?: NodeJS.Platform;
+  nodePath?: string;
+}): ManagedLaunchSpec {
+  const platform = input.platform ?? process.platform;
+  const { templateDir, profileDir, runtimeDir } = input;
+  const orcadEntry = join(runtimeDir, "orcad.js");
+  if (!existsSync(join(templateDir, "orcad.js"))) {
+    throw new UserError(
+      `Could not find orcad.js in ${templateDir}.`,
+      "Set ORCA_ORCAD_TEMPLATE_PATH to a complete Orca/orcad directory, or run without --native-history.",
+    );
+  }
+  const resourcesDir = dirname(templateDir);
+  const contentsDir =
+    platform === "darwin" && /[/\\]Contents[/\\]Resources$/i.test(resourcesDir)
+      ? dirname(resourcesDir)
+      : null;
+  const providerExec = findProviderExec(templateDir, contentsDir);
+  const macRunner = contentsDir
+    ? join(contentsDir, "Helpers", "Orca Agents.app", "Contents", "MacOS", "Orca Agents")
+    : null;
+  const orcadArgs = [orcadEntry, "--port", "0", "--bind", "127.0.0.1", "--no-pairing"];
+
+  if (
+    platform === "darwin" &&
+    macRunner &&
+    isRunnableFile(macRunner) &&
+    isRunnableFile("/usr/bin/sandbox-exec")
+  ) {
+    return {
+      command: "/usr/bin/sandbox-exec",
+      args: [
+        "-D", `PROFILE=${realpathSync(profileDir)}`,
+        "-D", `RUNTIME=${realpathSync(runtimeDir)}`,
+        "-p", PROFILE,
+        macRunner,
+        ...orcadArgs,
+      ],
+      templateDir,
+      providerExec,
+      sandboxed: true,
+    };
+  }
+
+  const nodeRunner = findBundledNode(templateDir, input.nodePath ?? process.execPath);
+  return {
+    command: nodeRunner,
+    args: orcadArgs,
+    templateDir,
+    providerExec,
+    sandboxed: false,
+  };
+}
+
 export class ManagedOrca {
   readonly dir: string;
   private readonly root: string;
+  private readonly templateDir: string;
   private server?: ChildProcess;
 
-  private constructor(dir: string, root: string) {
+  private constructor(dir: string, root: string, templateDir: string) {
     this.dir = dir;
     this.root = root;
+    this.templateDir = templateDir;
   }
 
   static async start(path: string | undefined, preview: boolean, signal: AbortSignal): Promise<ManagedOrca> {
-    requireNativeWriter();
-    const dir = resolve(orcaDataDirs(path)[0]!);
+    const { bundleDir } = requireNativeWriter();
+    const dir = resolve(resolveOrcaDataDir(path));
     requireStopped(dir, true);
-    const root = mkdtempSync("/tmp/t3o-");
-    const server = new ManagedOrca(preview ? join(root, "preview") : dir, root);
+    const root = mkdtempSync(join(tmpdir(), "t3o-"));
+    const server = new ManagedOrca(preview ? join(root, "preview") : dir, root, bundleDir);
     try {
       // Keep runtime bookkeeping, indexing and fresh profile files out of dry runs.
       if (preview && existsSync(dir)) {
@@ -49,8 +176,8 @@ export class ManagedOrca {
           if (!/^(profiles|host-installation\.json|orca-profile-index\.json|agent-session-domain\.db(?:-wal)?|agent-session-authority\.key|orchestration\.db(?:-wal)?)$/.test(name)) continue;
           cpSync(join(dir, name), join(server.dir, name), {
             recursive: true, mode: constants.COPYFILE_FICLONE,
-            filter: (path) => {
-              const entry = lstatSync(path);
+            filter: (entryPath) => {
+              const entry = lstatSync(entryPath);
               return entry.isFile() || entry.isDirectory();
             },
           });
@@ -70,18 +197,32 @@ export class ManagedOrca {
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     const temp = join(this.root, "tmp");
     mkdirSync(temp);
-    for (const entry of readdirSync(TEMPLATE)) {
-      const from = join(TEMPLATE, entry);
+    for (const entry of readdirSync(this.templateDir)) {
+      if (entry === "tmp") continue;
+      const from = join(this.templateDir, entry);
       const to = join(this.root, entry);
+      if (entry === "bin") {
+        // Merge template bin entries into our staged bin folder without colliding with `bin/`.
+        if (statSync(from).isDirectory()) {
+          for (const item of readdirSync(from)) {
+            const target = join(bin, item);
+            if (!existsSync(target)) symlinkSync(join(from, item), target);
+          }
+        }
+        continue;
+      }
       if (entry === "orcad.js") copyFileSync(from, to);
       else symlinkSync(from, to);
     }
-    symlinkSync(join(CONTENTS, "MacOS/orca-provider-exec"), join(bin, "orca-provider-exec"));
-    const child = spawn("/usr/bin/sandbox-exec", [
-      "-D", `PROFILE=${realpathSync(this.dir)}`, "-D", `RUNTIME=${realpathSync(this.root)}`,
-      "-p", PROFILE, RUNNER,
-      join(this.root, "orcad.js"), "--port", "0", "--bind", "127.0.0.1", "--no-pairing",
-    ], {
+    const spec = resolveManagedLaunch({
+      templateDir: this.templateDir,
+      profileDir: this.dir,
+      runtimeDir: this.root,
+    });
+    if (spec.providerExec && !existsSync(join(bin, "orca-provider-exec"))) {
+      symlinkSync(spec.providerExec, join(bin, "orca-provider-exec"));
+    }
+    const child = spawn(spec.command, spec.args, {
       cwd: homedir(), stdio: "ignore",
       env: { ...process.env, ORCA_USER_DATA_PATH: this.dir, ORCA_USER_DATA: this.dir,
         TMPDIR: temp, DO_NOT_TRACK: "1", ORCA_TELEMETRY_DISABLED: "1",

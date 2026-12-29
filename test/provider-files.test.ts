@@ -202,3 +202,57 @@ test("rotate only an unchanged Antigravity mirror's imported logs and roll back 
     assert.throws(() => rotateCopiedLogs(link, base, copy), /changed/);
   }
 });
+
+test("rotateCopiedLogs accepts sanitized <t3_code_instructions> copies and still detects external edits", async () => {
+  const { copyConversation } = await import("../src/sessions/antigravity.ts");
+  const { DatabaseSync } = await import("node:sqlite");
+  const cid = stableUuid("sanitized-rotate");
+  const base = join(root, "t3-san-rot");
+  const source = join(base, "userdata/providers/antigravity/account/antigravity-acp");
+  const copy = join(root, "mirror-san-rot");
+  const logs = (home: string) => join(home, "brain", cid, ".system_generated", "logs");
+  mkdirSync(join(source, "conversations"), { recursive: true });
+  mkdirSync(join(logs(source), "chunks/transcript"), { recursive: true });
+  const db = new DatabaseSync(join(source, "conversations", cid + ".db"));
+  db.exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY, payload TEXT)");
+  db.prepare("INSERT INTO steps VALUES (0, 'ok')").run();
+  db.close();
+  const summaries = new DatabaseSync(join(source, "conversation_summaries.db"));
+  summaries.exec(
+    "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, workspace_uris TEXT)",
+  );
+  summaries.prepare("INSERT INTO conversation_summaries VALUES (?, '', '[]')").run(cid);
+  summaries.close();
+
+  const raw = JSON.stringify({
+    type: "USER_INPUT",
+    created_at: "2026-01-01T00:00:00Z",
+    content: "<USER_REQUEST>\n<t3_code_instructions>T3</t3_code_instructions>\nReal ask\n</USER_REQUEST>",
+  }) + "\n";
+  const names = ["transcript.jsonl", "transcript_full.jsonl", "chunks/transcript/chunk_1.jsonl"];
+  for (const name of names) writeFileSync(join(logs(source), name), raw);
+
+  const made = await copyConversation({ from: source, to: copy, id: cid, title: "Title", cwd });
+  const link = {
+    agent: "antigravity", session: cid, from: "t3", kind: "copy",
+    written: made.copy, t3Seen: made.original,
+  } as ThreadLink;
+
+  // Copied logs are sanitized (differ from raw bytes), yet rotateCopiedLogs recognizes them.
+  const sanitized = readFileSync(join(logs(copy), "transcript.jsonl"), "utf8");
+  assert.notEqual(sanitized, raw);
+  assert.doesNotMatch(sanitized, /<t3_code_instructions>/);
+
+  const undo = rotateCopiedLogs(link, base, copy);
+  for (const name of names) {
+    assert.equal(existsSync(join(logs(copy), name)), false);
+    assert.equal(readFileSync(join(logs(copy), "../t3code2orca-imported", name), "utf8"), sanitized);
+    assert.equal(readFileSync(join(logs(source), name), "utf8"), raw);
+  }
+  undo();
+  assert.equal(readFileSync(join(logs(copy), "transcript.jsonl"), "utf8"), sanitized);
+
+  // Any external edit to the sanitized copy is still rejected.
+  appendFileSync(join(logs(copy), "transcript.jsonl"), '{"type":"USER_INPUT","content":"later"}\n');
+  assert.throws(() => rotateCopiedLogs(link, base, copy), /changed/);
+});

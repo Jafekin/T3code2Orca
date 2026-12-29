@@ -200,5 +200,9 @@ export function printPlan(plan: Plan, verbose: boolean): void {
     console.log(`\n${bold("Left alone")}`);
     for (const [reason, count] of plan.skipped) console.log(`  ${count} × ${reason}`);
   }
+  if (plan.notices.length > 0) {
+    console.log(`\n${bold("Notes")}`);
+    for (const message of plan.notices) console.log(`  ${yellow("!")} ${message}`);
+  }
   console.log("");
 }

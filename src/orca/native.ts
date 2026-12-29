@@ -4,9 +4,10 @@ import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import {
   chmodSync, constants, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync,
-  readFileSync, readdirSync, renameSync, rmSync, writeFileSync,
+  readFileSync, readdirSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { Worker } from "node:worker_threads";
@@ -18,29 +19,253 @@ import type { LinkedFork, T3Thread, ThreadLink } from "../model.ts";
 import { rotateCopiedLogs } from "../sessions/antigravity-log.ts";
 import { recordedOutputs } from "../sessions/codex.ts";
 import type { T3Api } from "../t3/api.ts";
-import { fileStamp, isProcessAlive, readJson } from "../util/files.ts";
+import { fileStamp, isProcessAlive, moveSync, readJson } from "../util/files.ts";
 import { errorMessage, sha256, UserError } from "../util/misc.ts";
-import { antigravityHome, realPath, samePath } from "../util/paths.ts";
+import { antigravityHome, orcaDataDirs, realPath, samePath } from "../util/paths.ts";
+import { findExecutable } from "../util/proc.ts";
 import { stageRefresh, type Refresh } from "./refresh.ts";
 import { forkBoundary, journalItems, turnIdOf, withImportedTools, type JournalItem, type KeepOutput } from "./timeline.ts";
 
 const DATABASE = "agent-session-domain.db";
-const BUNDLE = "/Applications/Orca.app/Contents/Resources/orcad-template";
-const WRITER = join(BUNDLE, "journal-sql-worker-entry.js");
-// This private command format is version specific. Never run an arbitrary worker from user data.
-const WRITER_SHA256 = "d066adc73811e3566b9b440201a02b7d0185b35e4119ca9282be41786bb142ac";
+const WRITER_NAME = "journal-sql-worker-entry.js";
+const MAC_BUNDLE = "/Applications/Orca.app/Contents/Resources/orcad-template";
+// Verified SHA-256 digests of Orca's pure-JS journal-sql-worker-entry.js (1.4.304+).
+const VERIFIED_WRITER_SHA256 = new Set([
+  "d066adc73811e3566b9b440201a02b7d0185b35e4119ca9282be41786bb142ac",
+]);
+// Required private protocol markers for verifying a newer Orca 1.4.304+ pure-JS writer on Linux/macOS.
+const WRITER_MARKERS = [
+  "epoch-replace",
+  "legacy_import",
+  "fork-boundary",
+  "journal_chat_state",
+  "agent_session_records",
+] as const;
 
-export function requireNativeWriter(): void {
-  if (typeof zlib.zstdDecompressSync !== "function") {
-    throw new UserError("Native history needs Node.js with Zstandard support (22.15+, 23.8+ or 24+).");
+export interface NativeBundle {
+  writer: string;
+  bundleDir: string;
+  explicit: boolean;
+}
+
+export interface BundleSearchOptions {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  home?: string;
+  extraDirs?: readonly string[];
+  executables?: readonly string[];
+}
+
+function resolveWriterInDir(dir: string): NativeBundle | null {
+  const candidates = [
+    dir,
+    join(dir, "orcad-template"),
+    join(dir, "resources", "orcad-template"),
+    join(dir, "Resources", "orcad-template"),
+  ];
+  for (const base of candidates) {
+    const writer = join(base, WRITER_NAME);
+    try {
+      if (statSync(writer).isFile()) {
+        return { writer, bundleDir: base, explicit: false };
+      }
+    } catch {
+      // Not here.
+    }
   }
-  if (process.platform !== "darwin" || !existsSync(WRITER) ||
-      createHash("sha256").update(readFileSync(WRITER)).digest("hex") !== WRITER_SHA256) {
+  return null;
+}
+
+const naturalDesc = new Intl.Collator("en", { numeric: true });
+
+/** Bounded breadth-first scan for `journal-sql-worker-entry.js` inside headless Orca install trees. */
+function scanForWriter(root: string, maxDepth = 3): NativeBundle | null {
+  try {
+    if (!statSync(root).isDirectory()) return null;
+  } catch {
+    return null;
+  }
+  const direct = resolveWriterInDir(root);
+  if (direct) return direct;
+  if (maxDepth <= 0) return null;
+  let entries: string[];
+  try {
+    entries = readdirSync(root).sort((a, b) => naturalDesc.compare(b, a));
+  } catch {
+    return null;
+  }
+  const SKIP = new Set(["node_modules", "profiles", "logs", "t3code2orca-backup", "t3code2orca-outputs"]);
+  for (const entry of entries) {
+    if (entry.startsWith(".") || SKIP.has(entry)) continue;
+    const child = join(root, entry);
+    try {
+      if (!lstatSync(child).isDirectory()) continue;
+    } catch {
+      continue;
+    }
+    const found = scanForWriter(child, maxDepth - 1);
+    if (found) return found;
+  }
+  return null;
+}
+
+/**
+ * Dynamically locates Orca's pure-JS `journal-sql-worker-entry.js` across macOS and Linux
+ * (desktop app bundles, headless `orcad` installations under `~/.orca`, PATH executables,
+ * common system directories, and explicit environment variable overrides).
+ */
+export function findNativeBundle(options: BundleSearchOptions = {}): NativeBundle | null {
+  const platform = options.platform ?? process.platform;
+  const vars = options.env ?? process.env;
+  const home = options.home ?? homedir();
+  const readEnv = (name: string): string | undefined => vars[name]?.trim() || undefined;
+  const expand = (path: string): string =>
+    path === "~" ? home : /^~[\\/]/.test(path) ? join(home, path.slice(2)) : path;
+
+  // 1. Explicit env overrides.
+  const explicitWriter = readEnv("ORCA_NATIVE_WRITER") ?? readEnv("T3CODE2ORCA_ORCA_WRITER");
+  if (explicitWriter) {
+    const file = resolve(expand(explicitWriter));
+    try {
+      if (statSync(file).isFile()) {
+        return { writer: file, bundleDir: dirname(file), explicit: true };
+      }
+    } catch {
+      // Fall through to report missing explicit path if nothing else matches.
+    }
+    return null;
+  }
+  let explicitDirSet = false;
+  for (const key of ["ORCA_ORCAD_TEMPLATE_PATH", "ORCA_ORCAD_DIR", "ORCA_RESOURCES_DIR", "ORCA_APP_DIR"]) {
+    const value = readEnv(key);
+    if (!value) continue;
+    explicitDirSet = true;
+    const found = resolveWriterInDir(resolve(expand(value)));
+    if (found) return { ...found, explicit: true };
+  }
+  if (explicitDirSet) return null;
+
+  // 2. Caller-provided extra directories (useful in tests and custom setups).
+  for (const dir of options.extraDirs ?? []) {
+    const found = resolveWriterInDir(dir) ?? scanForWriter(dir, 2);
+    if (found) return found;
+  }
+
+  // 3. macOS app bundles.
+  if (platform === "darwin") {
+    for (const dir of [
+      MAC_BUNDLE,
+      join(home, "Applications", "Orca.app", "Contents", "Resources", "orcad-template"),
+    ]) {
+      const found = resolveWriterInDir(dir);
+      if (found) return found;
+    }
+  }
+
+  // 4. Paths relative to `orcad`, `orca`, or `orca-ide` executables on PATH.
+  const executables = options.executables ?? (
+    ["orcad", "orca", "orca-ide"]
+      .map((name) => findExecutable([name]))
+      .filter((found): found is string => found !== null)
+  );
+  for (const exe of executables) {
+    const exeDir = dirname(realPath(exe));
+    for (const rel of [
+      exeDir,
+      join(exeDir, "orcad-template"),
+      join(exeDir, ".."),
+      join(exeDir, "..", "orcad-template"),
+      join(exeDir, "..", "resources", "orcad-template"),
+      join(exeDir, "..", "Resources", "orcad-template"),
+      join(exeDir, "..", "lib", "orca", "resources", "orcad-template"),
+      join(exeDir, "..", "share", "orca", "resources", "orcad-template"),
+    ]) {
+      const found = resolveWriterInDir(rel);
+      if (found) return found;
+    }
+  }
+
+  // 5. Orca data / headless server installation directories (~/.orca, ~/.local/share/Orca, etc.).
+  const dataDirs = orcaDataDirs(undefined, { platform, home, env: vars });
+  const headlessRoots = [
+    ...dataDirs,
+    join(home, ".orca"),
+    join(home, ".local", "share", "orca"),
+    join(home, ".local", "lib", "orca"),
+  ];
+  const seen = new Set<string>();
+  for (const root of headlessRoots) {
+    const resolved = resolve(root);
+    if (seen.has(resolved)) continue;
+    seen.add(resolved);
+    const found = scanForWriter(resolved, 3);
+    if (found) return found;
+  }
+
+  // 6. Common Linux system install locations.
+  if (platform === "linux") {
+    for (const dir of [
+      "/opt/Orca/resources/orcad-template",
+      "/opt/orca/resources/orcad-template",
+      "/opt/orca/orcad-template",
+      "/usr/lib/orca/resources/orcad-template",
+      "/usr/lib/orca-ide/resources/orcad-template",
+      "/usr/lib/orca/orcad-template",
+      "/usr/share/orca/resources/orcad-template",
+      "/usr/share/orca-ide/resources/orcad-template",
+      "/usr/local/lib/orca/resources/orcad-template",
+      "/usr/local/share/orca/orcad-template",
+    ]) {
+      const found = resolveWriterInDir(dir);
+      if (found) return found;
+    }
+  }
+
+  return null;
+}
+
+function verifyNativeWriter(bundle: NativeBundle): void {
+  const stat = statSync(bundle.writer);
+  if (!stat.isFile()) {
     throw new UserError(
-      "This Orca journal writer has not been verified (expected Orca 1.4.304 on macOS).",
+      `Orca journal writer at ${bundle.writer} is not a regular file.`,
       "Run without --native-history for a portable migration.",
     );
   }
+  if (process.platform !== "win32" && (stat.mode & 0o002) !== 0) {
+    throw new UserError(
+      `Refusing to run world-writable Orca journal writer at ${bundle.writer}.`,
+      "Fix its permissions or run without --native-history for a portable migration.",
+    );
+  }
+  const bytes = readFileSync(bundle.writer);
+  const digest = createHash("sha256").update(bytes).digest("hex");
+  if (VERIFIED_WRITER_SHA256.has(digest)) return;
+  const text = bytes.toString("utf8");
+  const hasMarkers = WRITER_MARKERS.every((marker) => text.includes(marker));
+  const hasSiblingOrcad =
+    existsSync(join(bundle.bundleDir, "orcad.js")) ||
+    existsSync(join(bundle.bundleDir, "orcad-server.js"));
+  if (hasMarkers && (hasSiblingOrcad || bundle.explicit)) return;
+  throw new UserError(
+    `This Orca journal writer (${bundle.writer}) does not match the expected Orca 1.4.304+ protocol.`,
+    "Update Orca, point ORCA_ORCAD_TEMPLATE_PATH to a valid orcad installation, or run without --native-history for a portable migration.",
+  );
+}
+
+export function requireNativeWriter(options: BundleSearchOptions = {}): NativeBundle {
+  if (typeof zlib.zstdDecompressSync !== "function") {
+    throw new UserError("Native history needs Node.js with Zstandard support (22.15+, 23.8+ or 24+).");
+  }
+  const bundle = findNativeBundle(options);
+  if (!bundle) {
+    throw new UserError(
+      "Could not find Orca's journal-sql-worker-entry.js for --native-history.",
+      "Install Orca / orcad, set ORCA_ORCAD_TEMPLATE_PATH (or ORCA_NATIVE_WRITER), or run without --native-history for a portable migration.",
+    );
+  }
+  verifyNativeWriter(bundle);
+  return bundle;
 }
 
 export function profileActive(dir: string): boolean {
@@ -354,7 +579,7 @@ export async function installHistory(
   t3: Pick<T3Api, "transcript" | "assertUnchanged"> & { connection?: { baseDir: string | null } },
   signal: AbortSignal,
 ): Promise<Map<string, HistoryResult>> {
-  requireNativeWriter();
+  const { writer } = requireNativeWriter();
   requireStopped(dir);
   const original = join(dir, DATABASE);
   const before = fileStamp(original);
@@ -371,7 +596,7 @@ export async function installHistory(
     copyFileSync(original, file, constants.COPYFILE_FICLONE);
     chmodSync(file, 0o600);
     const originals = originalOutputs(file, jobs);
-    worker = new Worker(WRITER, {
+    worker = new Worker(writer, {
       workerData: { filename: file, stateDirectory: stage, initialized: true },
     });
     await response(worker, "ready");
@@ -446,7 +671,7 @@ export async function installHistory(
     const old = join(stage, "previous.db");
     copyFileSync(original, old, constants.COPYFILE_FICLONE);
     chmodSync(old, 0o600);
-    renameSync(old, join(backup, DATABASE));
+    moveSync(old, join(backup, DATABASE));
     for (const digest of outputs) publishOutput(dir, stage, digest);
     const undo: (() => void)[] = [];
     try {
@@ -459,7 +684,7 @@ export async function installHistory(
       signal.throwIfAborted();
       requireStopped(dir);
       if (before !== fileStamp(original)) throw new Error("Orca changed during the import. Retry it.");
-      renameSync(file, original);
+      moveSync(file, original);
     } catch (error) {
       const errors: unknown[] = [];
       for (const restore of undo.reverse()) {

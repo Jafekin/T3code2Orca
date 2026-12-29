@@ -13,17 +13,17 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
-  renameSync,
   rmSync,
+  writeFileSync,
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 
 import type { Message } from "../model.ts";
-import { fileStamp } from "../util/files.ts";
+import { fileStamp, moveSync } from "../util/files.ts";
 import { sleep } from "../util/misc.ts";
-import { antigravityHome } from "../util/paths.ts";
+import { antigravityHome, realPath, relativeInside } from "../util/paths.ts";
 
 const COPY_ATTEMPTS = 3;
 const SUMMARIES = "conversation_summaries";
@@ -81,6 +81,7 @@ export async function copyConversation(input: {
     const original = await stageStable(from, id, staging);
     const staged = join(staging, `${id}.db`);
     settleDatabase(staged);
+    sanitizeStagedBrain(join(staging, "brain"));
     if (conversationStamp(to, id) !== existing) {
       throw new Error("Antigravity changed while staging the copy. Kept its conversation.");
     }
@@ -91,12 +92,12 @@ export async function copyConversation(input: {
       // A child conversation can belong to another copy already; only this one's own is replaced.
       if (name !== id && existsSync(target)) continue;
       rmSync(target, { recursive: true, force: true });
-      renameSync(join(staging, "brain", name), target);
+      moveSync(join(staging, "brain", name), target);
     }
     // The database goes last: with it in place the conversation counts as there.
     const target = databaseOf(to, id);
     for (const suffix of ["-wal", "-shm"]) rmSync(target + suffix, { force: true });
-    renameSync(staged, target);
+    moveSync(staged, target);
     copySummary(input, to);
     return { original, copy: conversationStamp(to, id)! };
   } finally {
@@ -152,6 +153,87 @@ export function antigravityChatBlocker(home = antigravityHome()): string | null 
       ? settings.modelProvider
       : undefined;
   return provider ? `${why} ${file} sets "modelProvider" (remove it, then run again)` : null;
+}
+
+export interface AntigravityPreflight {
+  home: string;
+  installed: boolean;
+  hasOAuthToken: boolean;
+  settingsBlocker: string | null;
+  untrustedWorkspaces: string[];
+  warnings: string[];
+}
+
+/**
+ * Inspects the local Antigravity CLI environment: whether `agy` is installed in Orca,
+ * whether an OAuth token file is present, whether `settings.json` has blockers, and
+ * whether target workspaces are listed in `trustedWorkspaces`.
+ */
+export function antigravityPreflight(options: {
+  home?: string;
+  agents?: readonly string[];
+  workspaces?: readonly string[];
+} = {}): AntigravityPreflight {
+  const home = options.home ?? antigravityHome();
+  const installed = options.agents === undefined ? true : options.agents.includes("antigravity");
+  const tokenPath = join(home, "antigravity-oauth-token");
+  let hasOAuthToken = false;
+  try {
+    const stat = lstatSync(tokenPath);
+    hasOAuthToken = stat.isFile() && stat.size > 0;
+  } catch {
+    hasOAuthToken = false;
+  }
+  const settingsBlocker = antigravityChatBlocker(home);
+  const settingsPath = join(home, "settings.json");
+  let trusted: string[] = [];
+  if (settingsBlocker === null && existsSync(settingsPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(settingsPath, "utf8").replace(/^\uFEFF/, "")) as {
+        trustedWorkspaces?: unknown;
+      };
+      if (Array.isArray(parsed?.trustedWorkspaces)) {
+        trusted = parsed.trustedWorkspaces
+          .filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "")
+          .map((entry) => realPath(entry));
+      }
+    } catch {
+      // Malformed settings.json is already surfaced by `settingsBlocker`.
+    }
+  }
+  const uniqueWorkspaces = [...new Set((options.workspaces ?? []).filter(Boolean))];
+  const untrustedWorkspaces = uniqueWorkspaces.filter((workspace) => {
+    const target = realPath(workspace);
+    return !trusted.some((root) => relativeInside(root, target) !== null);
+  });
+
+  const warnings: string[] = [];
+  if (!installed) {
+    warnings.push(
+      "Antigravity CLI (agy) is not installed in Orca; Antigravity threads will fall back to portable text copies when Claude/Codex is available.",
+    );
+  } else {
+    if (settingsBlocker) warnings.push(settingsBlocker);
+    if (!hasOAuthToken) {
+      warnings.push(
+        `Antigravity OAuth token not found at ${tokenPath}; opening Antigravity chats may fail until you sign in with \`agy\`.`,
+      );
+    }
+    if (untrustedWorkspaces.length > 0) {
+      warnings.push(
+        `Antigravity trustedWorkspaces in ${settingsPath} does not cover: ${untrustedWorkspaces.join(", ")}.`,
+      );
+    }
+  }
+
+  return {
+    home,
+    installed,
+    hasOAuthToken,
+    settingsBlocker,
+    untrustedWorkspaces,
+    warnings,
+  };
 }
 
 /** Copies the files until none changed underneath the copy, and returns the stamp they had. */
@@ -246,8 +328,8 @@ function copySummary(
   const summary: Row = {
     last_modified_time: now,
     last_user_input_time: now,
-    workspace_uris: JSON.stringify([pathToFileURL(input.cwd).href]),
     ...row,
+    workspace_uris: JSON.stringify([pathToFileURL(input.cwd).href]),
     conversation_id: input.id,
     title: input.title,
     app_data_dir: "antigravity-cli",
@@ -281,17 +363,119 @@ interface TranscriptRecord {
   created_at?: string;
 }
 
+const T3_INSTRUCTIONS_TAG = /<t3_code_instructions(?:\s[^>]*)?>[\s\S]*?<\/t3_code_instructions>/gi;
+
+/** Removes `<t3_code_instructions>...</t3_code_instructions>` blocks injected by T3 Code. */
+export function stripT3Instructions(text: string): string {
+  if (!/<t3_code_instructions(?:\s|>)/i.test(text)) return text.trim();
+  return text.replace(T3_INSTRUCTIONS_TAG, "").trim();
+}
+
+/**
+ * Cleans `<t3_code_instructions>` wrappers out of an Antigravity `USER_INPUT` content field
+ * while preserving `<USER_REQUEST>` / `<ADDITIONAL_METADATA>` structure and falling back to
+ * the original request text if stripping would leave it empty.
+ */
+export function sanitizeUserInputContent(content: string): string {
+  if (!/<t3_code_instructions(?:\s|>)/i.test(content)) return content;
+  const opener = "<USER_REQUEST>";
+  const closer = "</USER_REQUEST>";
+  const start = content.indexOf(opener);
+  const end = content.lastIndexOf(closer);
+  if (start >= 0 && end >= start + opener.length) {
+    const before = content.slice(0, start);
+    const inner = content.slice(start + opener.length, end);
+    const after = content.slice(end + closer.length);
+    const cleanedBefore = stripT3Instructions(before);
+    const cleanedInner = stripT3Instructions(inner);
+    const keptInner = cleanedInner || inner.trim();
+    if (!keptInner) return content;
+    const prefix = cleanedBefore ? `${cleanedBefore}\n` : "";
+    return `${prefix}${opener}\n${keptInner}\n${closer}${after}`;
+  }
+  const cleaned = stripT3Instructions(content);
+  return cleaned || content;
+}
+
+/**
+ * Deterministically strips T3 Code instruction wrappers from `USER_INPUT` lines in an
+ * Antigravity `transcript*.jsonl` file. Non-matching lines and partial trailing lines stay
+ * untouched byte-for-byte.
+ */
+export function sanitizeTranscriptText(raw: string): string {
+  if (!/<t3_code_instructions(?:\s|>)/i.test(raw)) return raw;
+  const lines = raw.split("\n");
+  let changed = false;
+  const cleaned = lines.map((line) => {
+    if (!/<t3_code_instructions(?:\s|>)/i.test(line)) return line;
+    let record: Record<string, unknown>;
+    try {
+      const parsed: unknown = JSON.parse(line);
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return line;
+      record = parsed as Record<string, unknown>;
+    } catch {
+      return line;
+    }
+    if (record["type"] !== "USER_INPUT" || typeof record["content"] !== "string") return line;
+    const next = sanitizeUserInputContent(record["content"]);
+    if (next === record["content"]) return line;
+    changed = true;
+    return JSON.stringify({ ...record, content: next });
+  });
+  return changed ? cleaned.join("\n") : raw;
+}
+
+function sanitizeTranscriptFile(path: string): void {
+  if (!existsSync(path) || !lstatSync(path).isFile()) return;
+  const raw = readFileSync(path, "utf8");
+  const cleaned = sanitizeTranscriptText(raw);
+  if (cleaned === raw) return;
+  writeFileSync(path, cleaned, "utf8");
+  if (process.platform !== "win32") chmodSync(path, 0o600);
+}
+
+/** Cleans copied transcripts inside staging only; never modifies the T3 Code source folder. */
+function sanitizeStagedBrain(brainDir: string): void {
+  if (!existsSync(brainDir)) return;
+  for (const conversation of readdirSync(brainDir)) {
+    const logs = join(brainDir, conversation, ".system_generated", "logs");
+    if (!existsSync(logs) || !lstatSync(logs).isDirectory()) continue;
+    for (const name of ["transcript.jsonl", "transcript_full.jsonl"]) {
+      sanitizeTranscriptFile(join(logs, name));
+    }
+    const chunks = join(logs, "chunks");
+    if (!existsSync(chunks) || !lstatSync(chunks).isDirectory()) continue;
+    for (const part of ["transcript", "transcript_full"]) {
+      const partDir = join(chunks, part);
+      if (!existsSync(partDir) || !lstatSync(partDir).isDirectory()) continue;
+      for (const name of readdirSync(partDir)) {
+        if (name.endsWith(".jsonl")) sanitizeTranscriptFile(join(partDir, name));
+      }
+    }
+  }
+}
+
+function chunkFiles(folder: string): string[] {
+  return readdirSync(folder)
+    .filter((name) => name.endsWith(".jsonl"))
+    .sort((a, b) => a.localeCompare(b, "en", { numeric: true }))
+    .map((name) => join(folder, name));
+}
+
 /** The words of a conversation, from the transcript `agy` keeps beside its database. */
 export function readTranscript(file: string): Message[] {
   const folder = dirname(file);
-  // A long conversation is split into numbered files.
-  const files =
-    basename(dirname(folder)) === "chunks"
-      ? readdirSync(folder)
-          .filter((name) => name.endsWith(".jsonl"))
-          .sort((a, b) => a.localeCompare(b, "en", { numeric: true }))
-          .map((name) => join(folder, name))
-      : [file];
+  // A long conversation is split into numbered files under `logs/chunks/<kind>/`.
+  let files: string[];
+  if (basename(dirname(folder)) === "chunks") {
+    files = chunkFiles(folder);
+  } else if (existsSync(file)) {
+    files = [file];
+  } else {
+    const stem = basename(file, ".jsonl");
+    const fallback = join(folder, "chunks", stem);
+    files = existsSync(fallback) && lstatSync(fallback).isDirectory() ? chunkFiles(fallback) : [file];
+  }
   return files
     .flatMap((path) => readFileSync(path, "utf8").split("\n"))
     .flatMap((line): Message[] => {
@@ -313,9 +497,11 @@ export function readTranscript(file: string): Message[] {
 }
 
 /** What the person typed. `agy` saves it between tags, followed by context it added itself. */
-function userRequest(content: string): string {
+export function userRequest(content: string): string {
   const opener = "<USER_REQUEST>";
   const start = content.indexOf(opener);
   const end = content.lastIndexOf("</USER_REQUEST>");
-  return (start < 0 || end < start ? content : content.slice(start + opener.length, end)).trim();
+  const raw = (start < 0 || end < start ? content : content.slice(start + opener.length, end)).trim();
+  const cleaned = stripT3Instructions(raw);
+  return cleaned || raw;
 }

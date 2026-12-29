@@ -1,13 +1,20 @@
 import { randomUUID } from "node:crypto";
 import {
+  chmodSync,
   closeSync,
+  copyFileSync,
+  cpSync,
   linkSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
+  readlinkSync,
   renameSync,
   rmSync,
   statSync,
+  symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
@@ -16,6 +23,54 @@ import { UserError } from "./misc.ts";
 
 const hasCode = (error: unknown, ...codes: string[]): boolean =>
   error instanceof Error && codes.includes((error as NodeJS.ErrnoException).code ?? "");
+
+/**
+ * Moves a file or directory across volumes safely. Uses atomic `renameSync` on the same
+ * filesystem and falls back to staging a copy beside `to`, atomically renaming it into place,
+ * and removing `from` only after publication when `EXDEV` occurs.
+ */
+export function moveSync(
+  from: string,
+  to: string,
+  rename: (source: string, destination: string) => void = renameSync,
+): void {
+  try {
+    rename(from, to);
+    return;
+  } catch (error) {
+    if (!hasCode(error, "EXDEV")) throw error;
+  }
+  const info = lstatSync(from);
+  const parent = dirname(to);
+  mkdirSync(parent, { recursive: true });
+  const temp = `${to}.t3o-${process.pid}-${randomUUID().slice(0, 8)}.tmp`;
+  try {
+    if (info.isDirectory()) {
+      cpSync(from, temp, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true });
+      renameSync(temp, to);
+      rmSync(from, { recursive: true, force: true });
+      return;
+    }
+    if (info.isSymbolicLink()) {
+      symlinkSync(readlinkSync(from), temp);
+      renameSync(temp, to);
+      rmSync(from, { force: true });
+      return;
+    }
+    copyFileSync(from, temp);
+    if (process.platform !== "win32") chmodSync(temp, info.mode & 0o777);
+    try {
+      utimesSync(temp, info.atime, info.mtime);
+    } catch {
+      // Preserve timestamps when the destination filesystem allows it.
+    }
+    renameSync(temp, to);
+    rmSync(from, { force: true });
+  } catch (error) {
+    rmSync(temp, { recursive: true, force: true });
+    throw error;
+  }
+}
 
 export function readJson<T>(path: string): T | null {
   let text: string;

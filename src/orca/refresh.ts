@@ -1,7 +1,7 @@
 // Existing native chats have two pieces of mutable state: the CLI's resumable session and
 // Orca's journal. Stage both before changing either. Keep the previous files for rollback.
 import {
-  existsSync, lstatSync, mkdtempSync, readdirSync, realpathSync, renameSync, writeFileSync,
+  existsSync, lstatSync, mkdtempSync, readdirSync, realpathSync, writeFileSync,
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
 
@@ -12,7 +12,7 @@ import { ARCHIVE, hasNewLogs, rotateCopiedLogs } from "../sessions/antigravity-l
 import { relocationContent } from "../sessions/relocate.ts";
 import { messagesStamp, writeTextSession } from "../sessions/text.ts";
 import { portableMessages, type TranscriptItem } from "../t3/history.ts";
-import { fileStamp } from "../util/files.ts";
+import { fileStamp, moveSync } from "../util/files.ts";
 import { antigravityHome, claudeHome, codexHome, relativeInside } from "../util/paths.ts";
 
 export interface Refresh {
@@ -26,21 +26,21 @@ const changed = () => new Error("The provider session changed. Kept the previous
 type Move = { staged: string; target: string; replace: boolean };
 
 /** Move only known, owned files. Never remove a directory of new user content. A failed
- * rename (e.g. a CLI home on another volume) restores everything moved so far. */
+ * move (including across volumes via `moveSync`) restores everything moved so far. */
 function publish(moves: Move[], backup: string, undo: (() => void)[]): void {
   const saved = mkdtempSync(join(backup, "session-"));
   for (const [i, { staged, target, replace }] of moves.entries()) {
     const previous = join(saved, i + "-" + basename(target));
     if (replace) {
-      renameSync(target, previous);
+      moveSync(target, previous);
       undo.push(() => {
         if (existsSync(target)) throw changed();
-        renameSync(previous, target);
+        moveSync(previous, target);
       });
     } else if (existsSync(target)) throw changed();
-    renameSync(staged, target);
+    moveSync(staged, target);
     // Preserve the rejected version too, in case another CLI started writing to it.
-    undo.push(() => renameSync(target, previous + ".rejected"));
+    undo.push(() => moveSync(target, previous + ".rejected"));
   }
 }
 

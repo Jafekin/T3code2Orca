@@ -1,5 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { readFileSync } from "node:fs";
 import { createInterface } from "node:readline/promises";
 import { parseArgs } from "node:util";
 
@@ -25,14 +24,20 @@ import {
   yellow,
   type Description,
 } from "./report.ts";
-import { antigravityChatBlocker, conversationStamp, findInT3 } from "./sessions/antigravity.ts";
+import {
+  antigravityChatBlocker,
+  antigravityPreflight,
+  conversationStamp,
+  findInT3,
+} from "./sessions/antigravity.ts";
 import { messagesStamp, textSessionId } from "./sessions/text.ts";
 import { installationLinks, State } from "./state.ts";
 import { T3Api } from "./t3/api.ts";
 import { T3Connection } from "./t3/connection.ts";
-import { acquireLock, fileStamp, isDirectory } from "./util/files.ts";
+import { acquireLock, fileStamp } from "./util/files.ts";
+import { inspectFolder } from "./util/git.ts";
 import { errorMessage, parseSince, plural, sleep, UserError } from "./util/misc.ts";
-import { antigravityHome, expandHome, orcaDataDirs, realPath, toolHome } from "./util/paths.ts";
+import { antigravityHome, expandHome, realPath, resolveOrcaDataDir, toolHome } from "./util/paths.ts";
 
 const HELP = `t3code2orca — move and sync projects and agent conversations between T3 Code and Orca
 
@@ -50,12 +55,12 @@ What to include
   -p, --project <name|folder>   Only this project. Repeat for more.
       --since <30d|12h|date>    Only conversations used since then
                                 (default: all of T3 Code's, the last 30d of Orca's)
-      --archived                Also archived T3 Code threads
+      --archived                Also archived T3 Code projects and threads
       --open <active|all|none>  T3 Code threads that open as Orca chats; the others are
                                 in Orca's Session History (default: active)
 
 How to copy
-      --native-history          to-orca only (macOS 1.4.304). Restore
+      --native-history          to-orca only (Orca 1.4.304+, macOS & Linux). Restore
                                 native turns, harness switches, forks and side chats offline
       --text-only               Copy the messages, never share the agent's own session
       --text-agent <claude|codex>  Continues conversations whose own agent cannot
@@ -253,7 +258,10 @@ class Apps {
     const map = new PathMap(rules, t3.local).withClones(t3.projects, orca.repos);
     const options = readOptions(flags, directions, orca);
     const plan = makePlan(t3, orca, this.state.links, map, options, this.facts());
-    return { plan, map };
+    const antigravityWarnings = directions.has("t3-to-orca")
+      ? collectAntigravityWarnings(plan, orca)
+      : [];
+    return { plan, map, antigravityWarnings };
   }
 
   private facts(): FileFacts {
@@ -261,9 +269,17 @@ class Apps {
     const { installationId } = this.orca.connection;
     // Read once a plan: every Antigravity thread asks.
     let antigravity: { blocker: string | null } | undefined;
+    const folders = new Map<string, ReturnType<typeof inspectFolder>>();
     return {
       canonical: realPath,
-      folder: (path) => ({ exists: isDirectory(path), git: existsSync(join(path, ".git")) }),
+      folder: (path) => {
+        let info = folders.get(path);
+        if (!info) {
+          info = inspectFolder(path);
+          folders.set(path, info);
+        }
+        return info;
+      },
       privateStamp: (id) => {
         const home = baseDir && findInT3(baseDir, id);
         return home ? conversationStamp(home, id) : null;
@@ -411,7 +427,7 @@ async function runOnce(
   const talks = !kept && !flags.json;
   // Pin an online preview to the exact profile an offline apply would target, even when
   // another Orca server is also available. Only the offline path can acquire a writer.
-  const profile = flags["native-history"] ? orcaDataDirs(flags["orca-home"])[0]! : undefined;
+  const profile = flags["native-history"] ? resolveOrcaDataDir(flags["orca-home"]) : undefined;
   const online = profile !== undefined && flags["dry-run"] && profileActive(profile);
   if (online) requireNativeWriter();
   const managed = profile !== undefined && !online
@@ -421,10 +437,12 @@ async function runOnce(
     .catch(async (error: unknown) => { await managed?.close(); throw error; });
   if (kept) kept.t3 = apps.t3.connection;
   try {
-    const { plan, map } = await apps.plan(flags, directions);
+    const { plan, map, antigravityWarnings } = await apps.plan(flags, directions);
     if (talks) {
       printHeader(apps);
       printPlan(plan, flags.verbose);
+      for (const warning of antigravityWarnings) console.log(yellow(`  ! ${warning}`));
+      if (antigravityWarnings.length) console.log("");
     }
     const dryRun = flags["dry-run"];
     const empty = plan.steps.length === 0;
@@ -501,6 +519,17 @@ async function runOnce(
       await managed?.close();
     }
   }
+}
+
+function collectAntigravityWarnings(plan: Plan, orca: OrcaSide): string[] {
+  const agySteps = plan.steps.filter(
+    (step): step is Extract<Plan["steps"][number], { do: "orca.addThread" }> =>
+      step.do === "orca.addThread" &&
+      (step.agent === "antigravity" || step.thread.driver === "antigravity"),
+  );
+  if (agySteps.length === 0) return [];
+  const workspaces = agySteps.filter((step) => step.agent === "antigravity").map((step) => step.path);
+  return antigravityPreflight({ agents: orca.agents, workspaces }).warnings;
 }
 
 function printHeader({ t3, orca }: Apps): void {

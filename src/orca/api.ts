@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { conversationKey } from "../agents.ts";
 import type { Message, OrcaRepo, OrcaSession, OrcaSide, OrcaWorkspace } from "../model.ts";
 import { readTranscript } from "../sessions/antigravity.ts";
-import { mapLimit, sha256 } from "../util/misc.ts";
+import { errorMessage, mapLimit, sha256 } from "../util/misc.ts";
 import { samePath } from "../util/paths.ts";
 import type { OrcaConnection } from "./connection.ts";
 import { readChat, toMessage, type Block, type Cursor } from "./history.ts";
@@ -228,12 +228,24 @@ export class OrcaApi {
   }
 
   async addRepo(path: string, name: string, git: boolean): Promise<string> {
-    const { repo } = await this.connection.call<{ repo: RepoRow }>("repo.add", {
-      path,
-      kind: git ? "git" : "folder",
-      displayName: name,
-    });
-    return repo.id;
+    try {
+      const { repo } = await this.connection.call<{ repo: RepoRow }>("repo.add", {
+        path,
+        kind: git ? "git" : "folder",
+        displayName: name,
+      });
+      return repo.id;
+    } catch (error) {
+      if (git && /dubious ownership|not a git repository/i.test(errorMessage(error))) {
+        const { repo } = await this.connection.call<{ repo: RepoRow }>("repo.add", {
+          path,
+          kind: "folder",
+          displayName: name,
+        });
+        return repo.id;
+      }
+      throw error;
+    }
   }
 
   async renameRepo(repoId: string, displayName: string): Promise<void> {

@@ -60,7 +60,7 @@ export interface FileFacts {
   /** The path without symlinks, when it is on this machine. */
   canonical: (path: string) => string;
   /** A folder that exists on Orca's machine, and whether it is the root of a Git checkout. */
-  folder: (path: string) => { exists: boolean; git: boolean };
+  folder: (path: string) => { exists: boolean; git: boolean; warning?: string };
   /** Stamp of T3 Code's private copy of an Antigravity conversation. */
   privateStamp: (id: string) => string | null;
   /** Whether what this tool wrote for Orca is still just that. */
@@ -74,7 +74,7 @@ export interface FileFacts {
 }
 
 export type Step =
-  | { do: "orca.addRepo"; project: T3Project; path: string; name: string; git: boolean }
+  | { do: "orca.addRepo"; project: T3Project; path: string; name: string; git: boolean; warning?: string }
   | { do: "orca.renameRepo"; repo: OrcaRepo; project: T3Project; title: string }
   | {
       do: "orca.addThread";
@@ -138,6 +138,8 @@ export interface Plan {
   steps: Step[];
   /** Why something was left out, and how often. */
   skipped: Map<string, number>;
+  /** Actionable details about skipped projects or environment caveats. */
+  notices: string[];
   /** T3 project id → Orca repo id, for projects both sides have. */
   pairs: Map<string, string>;
 }
@@ -167,6 +169,7 @@ const CONTINUED = "continued on both sides; each keeps its own version";
 class Planner {
   private readonly steps: Step[] = [];
   private readonly skipped = new Map<string, number>();
+  private readonly notices: string[] = [];
   private readonly pairs = new Map<string, string>();
   private readonly toOrca: boolean;
   private readonly toT3: boolean;
@@ -257,11 +260,15 @@ class Planner {
     this.planThreads(byProject);
     this.planSessions(byRepo);
     this.planLinked(byProject);
-    return { steps: this.steps, skipped: this.skipped, pairs: this.pairs };
+    return { steps: this.steps, skipped: this.skipped, notices: this.notices, pairs: this.pairs };
   }
 
   private skip(reason: string): void {
     this.skipped.set(reason, (this.skipped.get(reason) ?? 0) + 1);
+  }
+
+  private notice(message: string): void {
+    if (!this.notices.includes(message)) this.notices.push(message);
   }
 
   // Projects
@@ -292,6 +299,9 @@ class Planner {
       if (!this.toT3 || !this.inScope(null, repo)) continue;
       if (!this.named && this.links.projects.some((entry) => entry.orca === repo.id)) {
         this.skip("project was removed from T3 Code");
+        this.notice(
+          `Skipped project ${JSON.stringify(repo.name)} (${repo.path}) — it was previously removed from T3 Code. Pass --project ${JSON.stringify(repo.name)} to restore it.`,
+        );
         continue;
       }
       const root = this.map.toT3(repo.path);
@@ -312,8 +322,11 @@ class Planner {
 
   private inScope(project: T3Project | null, repo: OrcaRepo | null): boolean {
     if (!this.named) {
-      if (!project?.archived) return true;
+      if (!project?.archived || this.options.archived) return true;
       this.skip("project is archived in T3 Code");
+      this.notice(
+        `Skipped archived project ${JSON.stringify(project.title)} (${project.root}) — pass --archived or --project ${JSON.stringify(project.title)} to include it.`,
+      );
       return false;
     }
     return this.options.projects.some((wanted) => {
@@ -329,13 +342,16 @@ class Planner {
   private addsRepo(project: T3Project, path: string | null, wasLinked: boolean): boolean {
     if (wasLinked && !this.named) {
       this.skip("project was removed from Orca");
+      this.notice(
+        `Skipped project ${JSON.stringify(project.title)} (${project.root}) — it was previously removed from Orca. Pass --project ${JSON.stringify(project.title)} to restore it.`,
+      );
       return false;
     }
     if (path === null) {
       this.skip("T3 Code project has no known folder on this machine (clone it, or use --map)");
       return false;
     }
-    const { exists, git } = this.files.folder(path);
+    const { exists, git, warning } = this.files.folder(path);
     if (!exists) {
       this.skip("project folder no longer exists");
       return false;
@@ -343,7 +359,8 @@ class Planner {
     const used = this.t3.threads.some((thread) => thread.projectId === project.id && !thread.empty);
     if (project.scratch && !used) return false;
     const name = project.scratch ? "T3 Scratch" : project.title;
-    this.steps.push({ do: "orca.addRepo", project, path, name, git });
+    if (warning) this.notice(warning);
+    this.steps.push({ do: "orca.addRepo", project, path, name, git, ...(warning ? { warning } : {}) });
     return true;
   }
 
@@ -533,7 +550,13 @@ class Planner {
         ? { agent: session.agent, kind: "relocated" as const, session: relocatedId(this.files.textId(thread.id)) }
         : link ?? this.copyOf(thread, detailed);
       if (!copy) {
-        this.skip("neither Claude nor Codex is there to continue this agent's conversation");
+        if (orcaAgentOf(thread.driver) === "antigravity" && !this.orca.agents.includes("antigravity")) {
+          this.skip(
+            "Antigravity (agy) is not installed in Orca, and neither Claude nor Codex is available to continue it",
+          );
+        } else {
+          this.skip("neither Claude nor Codex is there to continue this agent's conversation");
+        }
         continue;
       }
       if (copy.kind === "text" && thread.empty) {
@@ -646,6 +669,7 @@ class Planner {
     const own = orcaAgentOf(thread.driver);
     if (
       own === "antigravity" &&
+      this.orca.agents.includes(own) &&
       (!thread.mixed || (detailed && this.available(own))) &&
       thread.nativeId &&
       this.t3.local &&

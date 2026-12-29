@@ -132,7 +132,7 @@ function plan(world: World) {
   };
   const links = { projects: [], threads: [], ...world.links };
   const directions = new Set<Direction>(world.to ?? ["t3-to-orca", "orca-to-t3"]);
-  const { steps, skipped } = makePlan(
+  const { steps, skipped, notices } = makePlan(
     t3,
     orca,
     links,
@@ -154,7 +154,7 @@ function plan(world: World) {
       ...world.files,
     },
   );
-  return { steps, links, skipped: [...skipped.keys()] };
+  return { steps, links, skipped: [...skipped.keys()], notices };
 }
 
 const does = (steps: Step[]) => steps.map((step) => step.do);
@@ -206,8 +206,34 @@ describe("projects", () => {
 
   test("archived ones and an unused scratch folder are left alone", () => {
     const orca = { repos: [], workspaces: [] };
-    assert.deepEqual(plan({ t3: { projects: [project({ archived: true })] }, orca }).steps, []);
+    const archived = plan({ t3: { projects: [project({ archived: true })] }, orca });
+    assert.deepEqual(archived.steps, []);
+    assert.ok(archived.notices.some((n) => /--archived/.test(n) && /App/.test(n)));
     assert.deepEqual(plan({ t3: { projects: [project({ scratch: true })] }, orca }).steps, []);
+    // --archived brings archived T3 projects into scope.
+    const included = plan({
+      t3: { projects: [project({ archived: true })] },
+      orca,
+      options: { archived: true },
+    });
+    assert.equal(only(included.steps, "orca.addRepo").project.id, "p");
+  });
+
+  test("previously removed projects emit actionable restore notices", () => {
+    const projects = [{ t3: "p", orca: "gone", title: "App" }];
+    const removed = plan({ orca: { repos: [], workspaces: [] }, links: { projects } });
+    assert.ok(removed.notices.some((n) => /--project "App"/.test(n)));
+  });
+
+  test("surfaces folder warnings (e.g. dubious ownership) on orca.addRepo and plan notices", () => {
+    const res = plan({
+      orca: { repos: [], workspaces: [] },
+      files: { folder: () => ({ exists: true, git: false, warning: "safe.directory needed" }) },
+    });
+    const add = only(res.steps, "orca.addRepo");
+    assert.equal(add.git, false);
+    assert.equal(add.warning, "safe.directory needed");
+    assert.deepEqual(res.notices, ["safe.directory needed"]);
   });
 });
 
@@ -233,6 +259,25 @@ describe("T3 Code threads", () => {
     const { steps } = add({ driver: "antigravity" }, { files: { privateStamp: () => "1" } });
     const { kind, agent, session: id } = only(steps, "orca.addThread");
     assert.deepEqual({ kind, agent, id }, { kind: "copy", agent: "antigravity", id: "native" });
+  });
+
+  test("fall back from Antigravity to textAgent when agy is not installed in Orca", () => {
+    const files = { privateStamp: () => "1" };
+    // With Claude available, falls back to a readable Claude text session (no zombie copy).
+    const fallback = add(
+      { driver: "antigravity" },
+      { orca: { agents: ["claude", "codex"] }, files },
+    );
+    const step = only(fallback.steps, "orca.addThread");
+    assert.deepEqual([step.kind, step.agent, step.session], ["text", "claude", "text-t"]);
+
+    // With no textAgent either, skips with a clear message instead of producing a zombie copy.
+    const noFallback = add(
+      { driver: "antigravity" },
+      { orca: { agents: [] }, options: { textAgent: null }, files },
+    );
+    assert.deepEqual(noFallback.steps, []);
+    assert.match(noFallback.skipped[0]!, /Antigravity \(agy\) is not installed/);
   });
 
   test("go as text when their agent's session is out of reach", () => {

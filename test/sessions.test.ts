@@ -6,14 +6,19 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { DatabaseSync } from "node:sqlite";
 
+import { pathToFileURL } from "node:url";
+
 import type { Message } from "../src/model.ts";
 import {
   antigravityChatBlocker,
+  antigravityPreflight,
   conversationStamp,
   copyConversation,
   findInT3,
   readTranscript,
   removeCopy,
+  sanitizeTranscriptText,
+  userRequest,
 } from "../src/sessions/antigravity.ts";
 import {
   alternate,
@@ -173,7 +178,10 @@ test("copies an Antigravity conversation, and nothing else", async () => {
     copy: conversationStamp(to, ID),
   });
   const row = summaries.prepare("SELECT * FROM conversation_summaries").get();
-  assert.deepEqual({ ...row }, { conversation_id: ID, title: "Cache", workspace_uris: "[]" });
+  assert.deepEqual(
+    { ...row },
+    { conversation_id: ID, title: "Cache", workspace_uris: JSON.stringify([pathToFileURL(root).href]) },
+  );
   summaries.close();
   const database = new DatabaseSync(join(to, "conversations", `${ID}.db`));
   assert.equal(database.prepare("SELECT count(*) AS n FROM steps").get()!["n"], 2);
@@ -273,4 +281,132 @@ test("reads the words of an Antigravity transcript", () => {
   writeFileSync(chunk(10), records.slice(1).join("\n"));
   writeFileSync(chunk(2), records[0]!);
   assert.deepEqual(read(chunk(10)), words);
+  // Falls back to chunks when the top-level transcript file is absent.
+  rmSync(file);
+  assert.deepEqual(read(file), words);
+});
+
+test("sanitizes <t3_code_instructions> in copied Antigravity transcripts without touching T3 source", async () => {
+  const cleanId = "1a2b3c4d-1111-4222-8333-444455556666";
+  const srcRoot = join(root, "t3-clean-src");
+  const srcHome = join(srcRoot, "userdata", "providers", "antigravity", "acct", "antigravity-acp");
+  const dstHome = join(root, "agy-clean-dst");
+  const logs = join(srcHome, "brain", cleanId, ".system_generated", "logs");
+  const chunks = join(logs, "chunks", "transcript");
+  mkdirSync(chunks, { recursive: true });
+  mkdirSync(join(srcHome, "conversations"), { recursive: true });
+  const at = "2026-02-03T04:05:06Z";
+  const wrapped1 =
+    "<USER_REQUEST>\n<t3_code_instructions>\n## T3 Code interaction\nDo X\n</t3_code_instructions>\n\nFix Linux path discovery\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nmeta\n</ADDITIONAL_METADATA>";
+  const wrapped2 =
+    "<t3_code_instructions>\nPrefix\n</t3_code_instructions>\n<USER_REQUEST>\nSecond turn prompt\n</USER_REQUEST>";
+  const unwrapped = "<t3_code_instructions>Rules</t3_code_instructions>\nPlain prompt without tag";
+  const onlyInstructions = "<USER_REQUEST>\n<t3_code_instructions>Only rules</t3_code_instructions>\n</USER_REQUEST>";
+  const lines = [
+    JSON.stringify({ type: "USER_INPUT", created_at: at, content: wrapped1 }),
+    JSON.stringify({
+      type: "PLANNER_RESPONSE",
+      created_at: at,
+      content: "Keep <t3_code_instructions> literally in assistant text",
+    }),
+    JSON.stringify({ type: "USER_INPUT", created_at: at, content: wrapped2 }),
+    JSON.stringify({ type: "USER_INPUT", created_at: at, content: unwrapped }),
+    JSON.stringify({ type: "USER_INPUT", created_at: at, content: onlyInstructions }),
+  ].join("\n") + "\n";
+
+  writeFileSync(join(logs, "transcript.jsonl"), lines);
+  writeFileSync(join(logs, "transcript_full.jsonl"), lines);
+  writeFileSync(join(chunks, "chunk_1.jsonl"), lines);
+  const db = new DatabaseSync(join(srcHome, "conversations", `${cleanId}.db`));
+  db.exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY, payload TEXT)");
+  db.prepare("INSERT INTO steps VALUES (0, 'x')").run();
+  db.close();
+  const summaries = new DatabaseSync(join(srcHome, "conversation_summaries.db"));
+  summaries.exec(
+    "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, workspace_uris TEXT)",
+  );
+  summaries
+    .prepare("INSERT INTO conversation_summaries VALUES (?, 'Old', ?)")
+    .run(cleanId, JSON.stringify(["file:///stale/t3/cwd"]));
+  summaries.close();
+
+  const targetCwd = join(root, "target-workspace");
+  mkdirSync(targetCwd, { recursive: true });
+  await copyConversation({ from: srcHome, id: cleanId, title: "Clean Title", cwd: targetCwd, to: dstHome });
+
+  // Original T3 files are strictly untouched.
+  assert.equal(readFileSync(join(logs, "transcript.jsonl"), "utf8"), lines);
+  assert.equal(readFileSync(join(logs, "transcript_full.jsonl"), "utf8"), lines);
+  assert.equal(readFileSync(join(chunks, "chunk_1.jsonl"), "utf8"), lines);
+
+  // Copied transcripts are valid JSONL with <t3_code_instructions> removed from USER_INPUT.
+  for (const rel of ["transcript.jsonl", "transcript_full.jsonl", "chunks/transcript/chunk_1.jsonl"]) {
+    const copied = readFileSync(join(dstHome, "brain", cleanId, ".system_generated", "logs", rel), "utf8");
+    const parsed = copied.trim().split("\n").map((line) => JSON.parse(line) as { type: string; content: string });
+    assert.equal(parsed.length, 5);
+    assert.equal(userRequest(parsed[0]!.content), "Fix Linux path discovery");
+    assert.doesNotMatch(parsed[0]!.content, /<t3_code_instructions>/);
+    assert.match(parsed[0]!.content, /<ADDITIONAL_METADATA>/);
+    assert.match(parsed[1]!.content, /<t3_code_instructions>/, "assistant text is untouched");
+    assert.equal(userRequest(parsed[2]!.content), "Second turn prompt");
+    assert.doesNotMatch(parsed[2]!.content, /<t3_code_instructions>/);
+    assert.equal(parsed[3]!.content, "Plain prompt without tag");
+    assert.ok(parsed[4]!.content.trim().length > 0, "empty-after-strip falls back instead of becoming empty");
+  }
+
+  // copySummary overwrites stale workspace_uris with target cwd.
+  const dstSummaries = new DatabaseSync(join(dstHome, "conversation_summaries.db"), { readOnly: true });
+  const row = dstSummaries.prepare("SELECT title, workspace_uris FROM conversation_summaries WHERE conversation_id = ?").get(cleanId) as {
+    title: string;
+    workspace_uris: string;
+  };
+  dstSummaries.close();
+  assert.equal(row.title, "Clean Title");
+  assert.equal(row.workspace_uris, JSON.stringify([pathToFileURL(targetCwd).href]));
+
+  // userRequest strips <t3_code_instructions> directly as well.
+  assert.equal(userRequest(wrapped1), "Fix Linux path discovery");
+  assert.equal(userRequest(unwrapped), "Plain prompt without tag");
+  assert.ok(userRequest(onlyInstructions).includes("Only rules"));
+  // sanitizeTranscriptText is idempotent.
+  const once = sanitizeTranscriptText(lines);
+  assert.equal(sanitizeTranscriptText(once), once);
+});
+
+test("antigravityPreflight checks agy availability, OAuth token, and trustedWorkspaces", () => {
+  const home = join(root, "agy-preflight");
+  const trustedDir = join(root, "trusted-ws");
+  const untrustedDir = join(root, "untrusted-ws");
+  mkdirSync(home, { recursive: true });
+  mkdirSync(join(trustedDir, "sub"), { recursive: true });
+  mkdirSync(untrustedDir, { recursive: true });
+
+  // Missing agy CLI.
+  const missingCli = antigravityPreflight({ home, agents: ["claude", "codex"], workspaces: [trustedDir] });
+  assert.equal(missingCli.installed, false);
+  assert.match(missingCli.warnings[0]!, /not installed/);
+
+  // Installed agy, missing OAuth token and untrusted workspace.
+  writeFileSync(join(home, "settings.json"), JSON.stringify({ trustedWorkspaces: [trustedDir] }));
+  const unsigned = antigravityPreflight({
+    home,
+    agents: ["antigravity"],
+    workspaces: [join(trustedDir, "sub"), untrustedDir],
+  });
+  assert.equal(unsigned.installed, true);
+  assert.equal(unsigned.hasOAuthToken, false);
+  assert.deepEqual(unsigned.untrustedWorkspaces, [untrustedDir]);
+  assert.ok(unsigned.warnings.some((w) => /antigravity-oauth-token/.test(w)));
+  assert.ok(unsigned.warnings.some((w) => /trustedWorkspaces/.test(w)));
+
+  // Signed in + trusted workspace => zero warnings.
+  writeFileSync(join(home, "antigravity-oauth-token"), "oauth-token-bytes");
+  const ready = antigravityPreflight({
+    home,
+    agents: ["antigravity"],
+    workspaces: [join(trustedDir, "sub")],
+  });
+  assert.equal(ready.hasOAuthToken, true);
+  assert.deepEqual(ready.untrustedWorkspaces, []);
+  assert.deepEqual(ready.warnings, []);
 });
