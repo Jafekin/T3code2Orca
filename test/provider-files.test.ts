@@ -18,7 +18,7 @@ import { messagesStamp, writeTextSession } from "../src/sessions/text.ts";
 import { fileStamp } from "../src/util/files.ts";
 import { sha256, stableUuid } from "../src/util/misc.ts";
 
-const root = realpathSync(mkdtempSync(join(tmpdir(), "t2o-files-")));
+const root = realpathSync.native(mkdtempSync(join(tmpdir(), "t2o-files-")));
 after(() => rmSync(root, { recursive: true, force: true }));
 process.env["CLAUDE_CONFIG_DIR"] = join(root, "claude");
 process.env["CODEX_HOME"] = join(root, "codex");
