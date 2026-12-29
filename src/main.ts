@@ -5,11 +5,16 @@ import { parseArgs } from "node:util";
 import type { PortableAgent } from "./agents.ts";
 import { applyPlan, firstImportId } from "./apply.ts";
 import { auditLinks } from "./audit.ts";
-import type { Links, OrcaSide } from "./model.ts";
+import type { Links, OrcaSide, T3Side } from "./model.ts";
 import { OrcaApi } from "./orca/api.ts";
 import { OrcaConnection } from "./orca/connection.ts";
 import { ManagedOrca } from "./orca/managed.ts";
-import { installHistory, profileActive, requireNativeWriter } from "./orca/native.ts";
+import {
+  installHistory,
+  isBackfillableNativeChat,
+  profileActive,
+  requireNativeWriter,
+} from "./orca/native.ts";
 import { sideChats } from "./orca/side.ts";
 import { parseMap, PathMap } from "./pathmap.ts";
 import { makePlan, type Direction, type FileFacts, type Plan, type PlanOptions } from "./plan.ts";
@@ -29,6 +34,8 @@ import {
   antigravityPreflight,
   conversationStamp,
   findInT3,
+  hasPollutedTranscript,
+  type AntigravityPreflightOptions,
 } from "./sessions/antigravity.ts";
 import { messagesStamp, textSessionId } from "./sessions/text.ts";
 import { installationLinks, State } from "./state.ts";
@@ -258,15 +265,17 @@ class Apps {
     const map = new PathMap(rules, t3.local).withClones(t3.projects, orca.repos);
     const options = readOptions(flags, directions, orca);
     const plan = makePlan(t3, orca, this.state.links, map, options, this.facts());
-    const antigravityWarnings = directions.has("t3-to-orca")
-      ? collectAntigravityWarnings(plan, orca)
-      : [];
-    return { plan, map, antigravityWarnings };
+    if (directions.has("t3-to-orca")) {
+      for (const warning of collectAntigravityWarnings(plan, t3, orca, this.state.links, map, flags.archived)) {
+        if (!plan.notices.includes(warning)) plan.notices.push(warning);
+      }
+    }
+    return { plan, map };
   }
 
   private facts(): FileFacts {
     const { baseDir, environmentId } = this.t3.connection;
-    const { installationId } = this.orca.connection;
+    const { installationId, dataDir } = this.orca.connection;
     // Read once a plan: every Antigravity thread asks.
     let antigravity: { blocker: string | null } | undefined;
     const folders = new Map<string, ReturnType<typeof inspectFolder>>();
@@ -299,6 +308,11 @@ class Apps {
         agent === "antigravity"
           ? (antigravity ??= { blocker: antigravityChatBlocker() }).blocker
           : null,
+      pollutedCopy: (link) =>
+        link.kind === "copy" && link.agent === "antigravity"
+          ? hasPollutedTranscript(antigravityHome(), link.session)
+          : false,
+      canBackfillHistory: (link, chatId) => isBackfillableNativeChat(dataDir, link, chatId),
     };
   }
 
@@ -437,12 +451,10 @@ async function runOnce(
     .catch(async (error: unknown) => { await managed?.close(); throw error; });
   if (kept) kept.t3 = apps.t3.connection;
   try {
-    const { plan, map, antigravityWarnings } = await apps.plan(flags, directions);
+    const { plan, map } = await apps.plan(flags, directions);
     if (talks) {
       printHeader(apps);
       printPlan(plan, flags.verbose);
-      for (const warning of antigravityWarnings) console.log(yellow(`  ! ${warning}`));
-      if (antigravityWarnings.length) console.log("");
     }
     const dryRun = flags["dry-run"];
     const empty = plan.steps.length === 0;
@@ -509,7 +521,9 @@ async function runOnce(
     if (flags.json && (!kept || results.length > 0)) {
       const skipped = Object.fromEntries(plan.skipped);
       const planned = plan.steps.map(describeStep);
-      console.log(JSON.stringify({ applied: applies, planned, skipped, results, failed, layout, layoutError }));
+      console.log(JSON.stringify({
+        applied: applies, planned, skipped, notices: plan.notices, results, failed, layout, layoutError,
+      }));
     }
     return { failed, declined: !applies };
   } finally {
@@ -521,15 +535,50 @@ async function runOnce(
   }
 }
 
-function collectAntigravityWarnings(plan: Plan, orca: OrcaSide): string[] {
-  const agySteps = plan.steps.filter(
-    (step): step is Extract<Plan["steps"][number], { do: "orca.addThread" }> =>
-      step.do === "orca.addThread" &&
-      (step.agent === "antigravity" || step.thread.driver === "antigravity"),
-  );
-  if (agySteps.length === 0) return [];
-  const workspaces = agySteps.filter((step) => step.agent === "antigravity").map((step) => step.path);
-  return antigravityPreflight({ agents: orca.agents, workspaces }).warnings;
+export function collectAntigravityWarnings(
+  plan: Plan,
+  t3: T3Side,
+  orca: OrcaSide,
+  links: Links,
+  map: PathMap,
+  archived = false,
+  preflightOptions?: AntigravityPreflightOptions,
+): string[] {
+  const workspaces: string[] = [];
+  let hasAntigravity = false;
+  for (const step of plan.steps) {
+    if (step.do === "orca.addThread" && (step.agent === "antigravity" || step.thread.driver === "antigravity")) {
+      hasAntigravity = true;
+      if (step.agent === "antigravity") workspaces.push(step.path);
+    } else if (step.do === "orca.refresh" && (step.link.agent === "antigravity" || step.thread.driver === "antigravity")) {
+      hasAntigravity = true;
+      if (step.link.agent === "antigravity") workspaces.push(step.path);
+    } else if (step.do === "orca.history" && step.thread.driver === "antigravity") {
+      hasAntigravity = true;
+    }
+  }
+  const byProject = new Map(t3.projects.map((p) => [p.id, p]));
+  const linkByThread = new Map(links.threads.map((l) => [l.t3, l]));
+  for (const thread of t3.threads) {
+    if (thread.subagent || (thread.archived && !archived)) continue;
+    if (!plan.pairs.has(thread.projectId)) continue;
+    const link = linkByThread.get(thread.id);
+    if (thread.driver === "antigravity" || link?.agent === "antigravity") {
+      hasAntigravity = true;
+      if (link?.agent === "antigravity" || orca.agents.includes("antigravity")) {
+        const project = byProject.get(thread.projectId);
+        const root = thread.worktreePath ?? project?.root;
+        const mapped = root ? map.toOrca(root) : null;
+        if (mapped) workspaces.push(mapped);
+      }
+    }
+  }
+  if (!hasAntigravity) return [];
+  return antigravityPreflight({
+    ...preflightOptions,
+    agents: orca.agents,
+    workspaces,
+  }).warnings;
 }
 
 function printHeader({ t3, orca }: Apps): void {

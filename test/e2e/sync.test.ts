@@ -54,8 +54,9 @@ describe("T3 Code and Orca on one machine", { skip: missing }, () => {
   });
 
   test("--json prints the plan for programs", () => {
-    const { planned, ...rest } = JSON.parse(app.run("to-orca", "--dry-run", "--json").output);
+    const { planned, notices, ...rest } = JSON.parse(app.run("to-orca", "--dry-run", "--json").output);
     assert.deepEqual(rest, { applied: false, skipped: {}, results: [], failed: 0 });
+    assert.ok(Array.isArray(notices));
     assert.deepEqual(planned[0], { app: "Orca", group: "Alpha", text: `add project ${alpha}` });
     assert.equal(planned.length, 5, "the project and its four conversations");
   });

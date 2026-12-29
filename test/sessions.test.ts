@@ -15,6 +15,7 @@ import {
   conversationStamp,
   copyConversation,
   findInT3,
+  hasPollutedTranscript,
   readTranscript,
   removeCopy,
   sanitizeTranscriptText,
@@ -409,4 +410,146 @@ test("antigravityPreflight checks agy availability, OAuth token, and trustedWork
   assert.equal(ready.hasOAuthToken, true);
   assert.deepEqual(ready.untrustedWorkspaces, []);
   assert.deepEqual(ready.warnings, []);
+});
+
+test("recovers truncated <t3_code_instructions> from transcript_full.jsonl, falls back cleanly, and strips all T3 wrappers", async () => {
+  const truncId = "2b3c4d5e-1111-4222-8333-444455556666";
+  const srcRoot = join(root, "t3-trunc-src");
+  const srcHome = join(srcRoot, "userdata", "providers", "antigravity", "acct", "antigravity-acp");
+  const dstHome = join(root, "agy-trunc-dst");
+  const logs = join(srcHome, "brain", truncId, ".system_generated", "logs");
+  mkdirSync(logs, { recursive: true });
+  mkdirSync(join(srcHome, "conversations"), { recursive: true });
+  const at = "2026-03-04T05:06:07Z";
+
+  // Compact transcript.jsonl truncated mid-<t3_code_instructions> (missing </t3_code_instructions>).
+  const compactFirst =
+    "<USER_REQUEST>\n<t3_code_instructions>\n## T3 Code interaction\n" +
+    "Rule line\n".repeat(40) +
+    "\n<truncated 12345 bytes>\nstill inside instructions without closing tag";
+  // Full transcript_full.jsonl has complete instructions + <user_request> + <runtime_info> + t3_feedback tails.
+  const fullFirst =
+    "<USER_REQUEST>\n<t3_code_instructions>\n## T3 Code interaction\nLong rules\n</t3_code_instructions>\n" +
+    "<user_request>\n更新网络配置\n</user_request>" +
+    "<runtime_info>In case you're asked: you are running in T3 Code through the Antigravity harness.</runtime_info>\n" +
+    "<t3_feedback>auto feedback</t3_feedback>\n" +
+    "[T3 Code: this message came through T3 Code's tools and may differ from CLI output]\n" +
+    "</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: now\n</ADDITIONAL_METADATA>";
+  const secondTurn =
+    "<t3_code_instructions>Short</t3_code_instructions><user_request>\n检查状态\n</user_request>" +
+    "<runtime_info>harness</runtime_info>\n[T3 Code: this message came through T3 Code's tools]";
+
+  const compactRaw = [
+    JSON.stringify({ type: "USER_INPUT", created_at: at, content: compactFirst }),
+    JSON.stringify({ type: "PLANNER_RESPONSE", created_at: at, content: "ok" }),
+    JSON.stringify({ type: "USER_INPUT", created_at: at, content: secondTurn }),
+  ].join("\n") + "\n";
+  const fullRaw = [
+    JSON.stringify({ type: "USER_INPUT", created_at: at, content: fullFirst }),
+    JSON.stringify({ type: "PLANNER_RESPONSE", created_at: at, content: "ok" }),
+    JSON.stringify({ type: "USER_INPUT", created_at: at, content: secondTurn }),
+  ].join("\n") + "\n";
+
+  writeFileSync(join(logs, "transcript.jsonl"), compactRaw);
+  writeFileSync(join(logs, "transcript_full.jsonl"), fullRaw);
+  const db = new DatabaseSync(join(srcHome, "conversations", `${truncId}.db`));
+  db.exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY, payload TEXT)");
+  db.prepare("INSERT INTO steps VALUES (0, 'x')").run();
+  db.close();
+  const summaries = new DatabaseSync(join(srcHome, "conversation_summaries.db"));
+  summaries.exec(
+    "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, workspace_uris TEXT)",
+  );
+  summaries.prepare("INSERT INTO conversation_summaries VALUES (?, 'Old', '[]')").run(truncId);
+  summaries.close();
+
+  assert.equal(hasPollutedTranscript(srcHome, truncId), true);
+  await copyConversation({ from: srcHome, id: truncId, title: "更新网络配置", cwd: root, to: dstHome });
+
+  // Original T3 source files remain untouched byte-for-byte.
+  assert.equal(readFileSync(join(logs, "transcript.jsonl"), "utf8"), compactRaw);
+  assert.equal(readFileSync(join(logs, "transcript_full.jsonl"), "utf8"), fullRaw);
+
+  // Both compact and full target copies are clean and free of T3 wrapper tags.
+  for (const name of ["transcript.jsonl", "transcript_full.jsonl"]) {
+    const copied = readFileSync(join(dstHome, "brain", truncId, ".system_generated", "logs", name), "utf8");
+    const parsed = copied.trim().split("\n").map((line) => JSON.parse(line) as { type: string; content: string });
+    assert.equal(userRequest(parsed[0]!.content), "更新网络配置");
+    assert.doesNotMatch(parsed[0]!.content, /<t3_code_instructions|<runtime_info|<t3_feedback|\[T3 Code:/i);
+    assert.doesNotMatch(parsed[0]!.content, /<\/?user_request(?:\s|>)/);
+    assert.match(parsed[0]!.content, /<ADDITIONAL_METADATA>/);
+    assert.equal(parsed[2]!.content, "检查状态");
+    assert.doesNotMatch(parsed[2]!.content, /<t3_code_instructions|<user_request|<USER_REQUEST|<runtime_info|\[T3 Code:/i);
+  }
+  assert.equal(hasPollutedTranscript(dstHome, truncId), false);
+
+  // Without transcript_full.jsonl: structured recovery & fallbackTitle (never leaks <t3_code_instructions>).
+  const structuralUserReq = JSON.stringify({
+    type: "USER_INPUT",
+    content: "<t3_code_instructions>rules...\n<truncated 8000 bytes>\n<user_request>\n修复网络\n</user_request><runtime_info>unclosed",
+  });
+  assert.equal(
+    JSON.parse(sanitizeTranscriptText(structuralUserReq)).content,
+    "修复网络",
+  );
+  const structuralUserMsg = JSON.stringify({
+    type: "USER_INPUT",
+    content: "<t3_code_instructions>rules...\n<truncated 8000 bytes>\nUser message:\n重启服务\n[T3 Code: unclosed",
+  });
+  assert.equal(
+    JSON.parse(sanitizeTranscriptText(structuralUserMsg)).content,
+    "重启服务",
+  );
+  const completelyLost = JSON.stringify({
+    type: "USER_INPUT",
+    content: compactFirst,
+  });
+  const recoveredByTitle = JSON.parse(
+    sanitizeTranscriptText(completelyLost, { fallbackTitle: "更新网络配置" }),
+  ).content as string;
+  assert.equal(recoveredByTitle, "更新网络配置");
+  assert.doesNotMatch(recoveredByTitle, /<t3_code_instructions>/i);
+
+  // Direct userRequest() strips all wrappers and never leaks unclosed instructions.
+  assert.equal(userRequest(fullFirst), "更新网络配置");
+  assert.equal(userRequest(secondTurn), "检查状态");
+  assert.equal(userRequest(compactFirst, "更新网络配置"), "更新网络配置");
+  assert.equal(userRequest(compactFirst), "");
+});
+
+test("antigravityPreflight returns installed: false when only ~/.gemini/antigravity-cli exists without agy binary", () => {
+  const home = join(root, "agy-dir-only");
+  const emptyBin = join(root, "empty-bin");
+  const dirNamedAgy = join(root, "dir-named-agy-bin");
+  const realBin = join(root, "real-agy-bin");
+  mkdirSync(join(home, "conversations"), { recursive: true });
+  mkdirSync(join(home, "brain"), { recursive: true });
+  writeFileSync(join(home, "settings.json"), "{}");
+  mkdirSync(emptyBin, { recursive: true });
+  mkdirSync(join(dirNamedAgy, "agy"), { recursive: true });
+  mkdirSync(realBin, { recursive: true });
+
+  // Directory ~/.gemini/antigravity-cli exists, but no agy binary and agents=[] => installed: false.
+  const noAgents = antigravityPreflight({ home, agents: [] });
+  assert.equal(noAgents.installed, false);
+  assert.ok(noAgents.warnings.some((w) => /not installed/i.test(w) && /textAgent/i.test(w)));
+
+  // Without `agents`, probes PATH only (never treats home directory existence as installed).
+  const emptyPath = antigravityPreflight({ home, env: { PATH: emptyBin } });
+  assert.equal(emptyPath.installed, false);
+  assert.ok(emptyPath.warnings.some((w) => /not installed/i.test(w)));
+
+  // A subdirectory named `agy` on PATH is NOT a runnable binary.
+  const dirNotExe = antigravityPreflight({ home, env: { PATH: dirNamedAgy } });
+  assert.equal(dirNotExe.installed, false);
+
+  // Injected findCli hook works cleanly.
+  assert.equal(antigravityPreflight({ home, findCli: () => null }).installed, false);
+  assert.equal(antigravityPreflight({ home, findCli: () => "/usr/local/bin/agy" }).installed, true);
+
+  // Real executable `agy` on PATH => installed: true.
+  const agyExe = join(realBin, process.platform === "win32" ? "agy.cmd" : "agy");
+  writeFileSync(agyExe, "#!/bin/sh\n", { mode: 0o755 });
+  const withExe = antigravityPreflight({ home, env: { PATH: realBin } });
+  assert.equal(withExe.installed, true);
 });

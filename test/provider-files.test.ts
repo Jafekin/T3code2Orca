@@ -256,3 +256,51 @@ test("rotateCopiedLogs accepts sanitized <t3_code_instructions> copies and still
   appendFileSync(join(logs(copy), "transcript.jsonl"), '{"type":"USER_INPUT","content":"later"}\n');
   assert.throws(() => rotateCopiedLogs(link, base, copy), /changed/);
 });
+
+test("rotateCopiedLogs accepts compact transcript recovered from transcript_full.jsonl", async () => {
+  const { copyConversation } = await import("../src/sessions/antigravity.ts");
+  const { DatabaseSync } = await import("node:sqlite");
+  const cid = stableUuid("truncated-rotate");
+  const base = join(root, "t3-trunc-rot");
+  const source = join(base, "userdata/providers/antigravity/account/antigravity-acp");
+  const copy = join(root, "mirror-trunc-rot");
+  const logs = (home: string) => join(home, "brain", cid, ".system_generated", "logs");
+  mkdirSync(logs(source), { recursive: true });
+  mkdirSync(join(source, "conversations"), { recursive: true });
+  const db = new DatabaseSync(join(source, "conversations", cid + ".db"));
+  db.exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY, payload TEXT)");
+  db.prepare("INSERT INTO steps VALUES (0, 'ok')").run();
+  db.close();
+  const summaries = new DatabaseSync(join(source, "conversation_summaries.db"));
+  summaries.exec(
+    "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, workspace_uris TEXT)",
+  );
+  summaries.prepare("INSERT INTO conversation_summaries VALUES (?, '', '[]')").run(cid);
+  summaries.close();
+
+  const compactRaw = JSON.stringify({
+    type: "USER_INPUT",
+    created_at: "2026-01-01T00:00:00Z",
+    content: "<USER_REQUEST>\n<t3_code_instructions>\nRules\n<truncated 9000 bytes>\nstill rules",
+  }) + "\n";
+  const fullRaw = JSON.stringify({
+    type: "USER_INPUT",
+    created_at: "2026-01-01T00:00:00Z",
+    content: "<USER_REQUEST>\n<t3_code_instructions>Rules</t3_code_instructions><user_request>\n更新网络配置\n</user_request><runtime_info>meta</runtime_info>\n</USER_REQUEST>",
+  }) + "\n";
+  writeFileSync(join(logs(source), "transcript.jsonl"), compactRaw);
+  writeFileSync(join(logs(source), "transcript_full.jsonl"), fullRaw);
+
+  const made = await copyConversation({ from: source, to: copy, id: cid, title: "更新网络配置", cwd });
+  const link = {
+    agent: "antigravity", session: cid, from: "t3", kind: "copy", title: "更新网络配置",
+    written: made.copy, t3Seen: made.original,
+  } as ThreadLink;
+
+  assert.equal(JSON.parse(readFileSync(join(logs(copy), "transcript.jsonl"), "utf8").trim()).content, "更新网络配置");
+  const undo = rotateCopiedLogs(link, base, copy);
+  assert.equal(existsSync(join(logs(copy), "transcript.jsonl")), false);
+  assert.equal(readFileSync(join(logs(source), "transcript.jsonl"), "utf8"), compactRaw);
+  undo();
+  assert.equal(existsSync(join(logs(copy), "transcript.jsonl")), true);
+});

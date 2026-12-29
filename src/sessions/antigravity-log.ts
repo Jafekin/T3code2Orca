@@ -5,12 +5,19 @@
 import {
   existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmdirSync,
 } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 
 import type { ThreadLink } from "../model.ts";
 import { moveSync } from "../util/files.ts";
 import { antigravityHome } from "../util/paths.ts";
-import { conversationStamp, findInT3, sanitizeTranscriptText } from "./antigravity.ts";
+import {
+  conversationStamp,
+  countUserInputs,
+  findInT3,
+  readFullUserInputs,
+  sanitizeTranscriptText,
+} from "./antigravity.ts";
 
 const FILES = ["transcript.jsonl", "transcript_full.jsonl"];
 const PARTS = ["transcript", "transcript_full"];
@@ -38,12 +45,41 @@ export function hasNewLogs(home: string, id: string): boolean {
   return entries(join(home, "brain", id, ".system_generated", "logs")).length > 0;
 }
 
+interface MirrorContext {
+  fullUserInputs: readonly string[];
+  fallbackTitles: readonly (string | undefined)[];
+}
+
+function summaryTitleOf(home: string, id: string): string | undefined {
+  const file = join(home, "conversation_summaries.db");
+  if (!existsSync(file)) return undefined;
+  try {
+    const db = new DatabaseSync(file, { readOnly: true });
+    try {
+      const row = db
+        .prepare("SELECT title FROM conversation_summaries WHERE conversation_id = ?")
+        .get(id) as { title?: unknown } | undefined;
+      return typeof row?.title === "string" && row.title.trim() ? row.title.trim() : undefined;
+    } finally {
+      db.close();
+    }
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Verifies that `copyPath` is still an untouched mirror of `sourcePath` — either byte-identical
- * or equal to the exact deterministic `<t3_code_instructions>`-sanitized copy produced by
- * `copyConversation()`. Any external edit or appended turn fails verification.
+ * or equal to the exact deterministic sanitized copy produced by `copyConversation()`. Any
+ * external edit or appended turn fails verification.
  */
-function matchesMirror(sourcePath: string, copyPath: string): boolean {
+function matchesMirror(
+  sourcePath: string,
+  copyPath: string,
+  ctx: MirrorContext,
+  compact: boolean,
+  startUserInputIndex = 0,
+): boolean {
   const left = lstatSync(sourcePath);
   const right = lstatSync(copyPath);
   if (left.isFile() && right.isFile()) {
@@ -51,17 +87,37 @@ function matchesMirror(sourcePath: string, copyPath: string): boolean {
     const leftBytes = readFileSync(sourcePath);
     const rightBytes = readFileSync(copyPath);
     if (left.size === right.size && leftBytes.equals(rightBytes)) return true;
-    const expected = Buffer.from(sanitizeTranscriptText(leftBytes.toString("utf8")), "utf8");
-    return expected.equals(rightBytes);
+    const leftText = leftBytes.toString("utf8");
+    for (const fallbackTitle of ctx.fallbackTitles) {
+      const expected = Buffer.from(
+        sanitizeTranscriptText(leftText, {
+          fullUserInputs: compact ? ctx.fullUserInputs : undefined,
+          startUserInputIndex,
+          fallbackTitle,
+        }),
+        "utf8",
+      );
+      if (expected.equals(rightBytes)) return true;
+    }
+    return false;
   }
   if (!left.isDirectory() || !right.isDirectory()) return false;
-  const files = readdirSync(sourcePath);
-  return files.length === readdirSync(copyPath).length && files.every((name) =>
-    /^[A-Za-z0-9_-]+\.jsonl$/.test(name) &&
-    existsSync(join(copyPath, name)) &&
-    lstatSync(join(sourcePath, name)).isFile() &&
-    matchesMirror(join(sourcePath, name), join(copyPath, name)));
+  const files = readdirSync(sourcePath).sort((a, b) => a.localeCompare(b, "en", { numeric: true }));
+  if (files.length !== readdirSync(copyPath).length) return false;
+  let index = 0;
+  for (const name of files) {
+    if (!/^[A-Za-z0-9_-]+\.jsonl$/.test(name)) return false;
+    const srcFile = join(sourcePath, name);
+    const dstFile = join(copyPath, name);
+    if (!existsSync(dstFile) || !lstatSync(srcFile).isFile()) return false;
+    if (!matchesMirror(srcFile, dstFile, ctx, compact, index)) return false;
+    if (compact) index += countUserInputs(readFileSync(srcFile, "utf8"));
+  }
+  return true;
 }
+
+const isCompactEntry = (name: string): boolean =>
+  name === "transcript.jsonl" || basename(name) === "transcript";
 
 /** Check again just before publication. A matching id alone does not authorize moving a log. */
 export function rotateCopiedLogs(
@@ -81,9 +137,15 @@ export function rotateCopiedLogs(
   const old = join(source, "logs");
   const names = entries(active);
   if (names.length === 0) return () => {};
+  const ctx: MirrorContext = {
+    fullUserInputs: readFullUserInputs(old),
+    fallbackTitles: [...new Set([link.title ?? undefined, summaryTitleOf(home, id), undefined])],
+  };
   if (realpathSync(copy) !== copy || realpathSync(source) !== source || existsSync(archive) ||
       names.join() !== entries(old).join() ||
-      !names.every((name) => matchesMirror(join(old, name), join(active, name)))) throw conflict();
+      !names.every((name) => matchesMirror(join(old, name), join(active, name), ctx, isCompactEntry(name)))) {
+    throw conflict();
+  }
 
   const moved: string[] = [];
   const undo = () => {
@@ -103,7 +165,9 @@ export function rotateCopiedLogs(
     }
     if (entries(active).length || conversationStamp(home, id) !== link.written ||
         conversationStamp(original, id) !== link.t3Seen ||
-        !names.every((name) => matchesMirror(join(old, name), join(archive, name)))) throw conflict();
+        !names.every((name) => matchesMirror(join(old, name), join(archive, name), ctx, isCompactEntry(name)))) {
+      throw conflict();
+    }
     return undo;
   } catch (error) {
     undo();

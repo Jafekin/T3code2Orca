@@ -26,6 +26,7 @@ import {
   type T3Thread,
   type ThreadLink,
 } from "./model.ts";
+import type { HistoryBackfill } from "./orca/native.ts";
 import type { PathMap } from "./pathmap.ts";
 import { relocatedId } from "./sessions/relocate.ts";
 import { deepestContaining, pathKey, samePath } from "./util/paths.ts";
@@ -71,6 +72,10 @@ export interface FileFacts {
   importedId: (session: OrcaSession) => string;
   /** Why Orca will refuse to open this agent's conversations as chats, or null. */
   chatBlocker: (agent: string) => string | null;
+  /** Whether an already-copied Antigravity transcript still contains unstripped T3 wrappers. */
+  pollutedCopy?: (link: ThreadLink) => boolean;
+  /** Whether an existing Orca chat without `link.history` is an untouched adopted chat eligible for offline backfill. */
+  canBackfillHistory?: (link: ThreadLink, chatId: string) => boolean;
 }
 
 export type Step =
@@ -96,7 +101,7 @@ export type Step =
       /** The link of an earlier copy that never became a chat, which this one replaces. */
       replaces: ThreadLink | null;
     }
-  | { do: "orca.history"; thread: T3Thread; project: T3Project; refreshPath?: string }
+  | { do: "orca.history"; thread: T3Thread; project: T3Project; refreshPath?: string; backfill?: HistoryBackfill }
   | { do: "orca.refresh"; thread: T3Thread; path: string; link: ThreadLink }
   | { do: "orca.renameChat"; link: ThreadLink; chatId: string; title: string }
   | {
@@ -166,6 +171,15 @@ export const githubNumber = (thread: T3Thread): number | null =>
 
 const CONTINUED = "continued on both sides; each keeps its own version";
 
+function parseJournalRevision(revision: string | undefined): { epoch: string; sequence: number } | null {
+  if (!revision) return null;
+  const sep = revision.lastIndexOf(":");
+  if (sep <= 0) return null;
+  const epoch = revision.slice(0, sep);
+  const sequence = Number(revision.slice(sep + 1));
+  return epoch && Number.isSafeInteger(sequence) && sequence >= 0 ? { epoch, sequence } : null;
+}
+
 class Planner {
   private readonly steps: Step[] = [];
   private readonly skipped = new Map<string, number>();
@@ -186,6 +200,8 @@ class Planner {
   private readonly adding = new Set<string>();
   /** A changed native handle or journal must also block linked file refreshes. */
   private readonly protectedThreads = new Set<string>();
+  /** Links freshly recovered in this run (distinct from persisted dirty `title: null` links). */
+  private readonly recovered = new Set<ThreadLink>();
   private readonly t3: T3Side;
   private readonly orca: OrcaSide;
   private readonly links: Links;
@@ -467,6 +483,7 @@ class Planner {
       ...(session.chatId ? { chatId: session.chatId, opened: true } : {}),
     };
     this.links.threads.push(link);
+    this.recovered.add(link);
     this.indexLink(link);
   }
 
@@ -522,17 +539,116 @@ class Planner {
           link.opened = true;
           link.chatId ??= session.chatId;
         }
-        // Honour an explicit folder move without changing the original transcript.
-        const mapped = session?.cwd && this.map.toOrca(session.cwd);
-        if (detailed && link.kind === "shared" && !link.opened && session?.cwd && mapped &&
-            (link.agent === "claude" || link.agent === "pi") &&
-            !samePath(this.files.canonical(session.cwd), this.files.canonical(mapped))) {
-          sourceFile = session.file;
-        }
-        if (sourceFile || (this.outdated(thread, link) && !(detailed && this.available(link.agent)))) {
+        const isSavedDirty = !this.recovered.has(link) && link.from === "t3" && link.title === null;
+        const zombieAntigravity =
+          link.from === "t3" &&
+          link.kind === "copy" &&
+          link.agent === "antigravity" &&
+          !link.chatId &&
+          !link.opened &&
+          !this.orca.agents.includes("antigravity");
+
+        if (zombieAntigravity) {
+          if (this.options.textAgent && !thread.empty) {
+            replaces = link;
+            link = undefined;
+          } else {
+            this.notice(
+              "Existing Antigravity copies cannot be opened because Antigravity CLI (agy) is not installed, and no textAgent (Claude/Codex) is available to convert them.",
+            );
+            this.skip(
+              "Antigravity (agy) is not installed in Orca, and neither Claude nor Codex is available to continue it",
+            );
+            continue;
+          }
+        } else if (isSavedDirty && !session) {
+          // Half-committed dirty link (title: null) with missing target session: re-migrate cleanly.
           replaces = link;
           link = undefined;
-        } else if ((!wantsChat && !detailed) || !session || link.opened || !this.canOpen(link.agent)) continue;
+        } else if (
+          isSavedDirty &&
+          link.kind === "copy" &&
+          link.agent === "antigravity" &&
+          !link.chatId &&
+          !link.opened &&
+          Boolean(this.files.pollutedCopy?.(link)) &&
+          this.files.untouched(link) &&
+          this.files.privateStamp(link.session) !== null
+        ) {
+          replaces = link;
+          link = undefined;
+        } else {
+          // Backfill native history on an existing v0.2.1 Orca chat that has no `link.history` yet.
+          const canBackfillExistingChat =
+            detailed &&
+            !history &&
+            link.from === "t3" &&
+            !this.recovered.has(link) &&
+            Boolean(session?.chatId) &&
+            (!link.chatId || link.chatId === session!.chatId) &&
+            !session!.switches?.length &&
+            !session!.historyUnavailable &&
+            !(link.kind === "copy" && !link.written);
+          if (canBackfillExistingChat && session?.chatId) {
+            const cursor = parseJournalRevision(session.journalRevision);
+            const orcaMoved = link.orcaSeen !== "" && revisionOf(session) !== link.orcaSeen;
+            const untouched = link.kind === "shared" || this.files.untouched(link);
+            const eligible =
+              cursor !== null &&
+              !orcaMoved &&
+              untouched &&
+              (this.files.canBackfillHistory?.(link, session.chatId) ?? true);
+            if (eligible && cursor) {
+              if (thread.busy) {
+                this.skip("thread is running a turn in T3 Code (the next run picks it up)");
+                continue;
+              }
+              const driver = orcaAgentOf(thread.driver) ?? thread.driver;
+              const source = thread.nativeId ? conversationKey(driver, thread.nativeId) : null;
+              link.chatId = session.chatId;
+              this.steps.push({
+                do: "orca.history",
+                project,
+                thread,
+                backfill: { chatId: session.chatId, source, cursor },
+              });
+              continue;
+            }
+            if (cursor !== null) {
+              this.protectedThreads.add(thread.id);
+              this.skip("the Orca chat already has user activity; kept its existing history");
+              continue;
+            }
+          }
+
+          // Existing linked thread whose Orca DB has no chat row (`session.chatId === null`)
+          // when `--native-history` is requested: adopt cleanly and write native history.
+          const missingNativeChat =
+            detailed &&
+            !history &&
+            link.from === "t3" &&
+            Boolean(session) &&
+            session!.chatId === null &&
+            !(link.kind === "copy" && !link.written);
+
+          // Honour an explicit folder move without changing the original transcript.
+          const mapped = session?.cwd && this.map.toOrca(session.cwd);
+          if (detailed && link.kind === "shared" && !link.opened && session?.cwd && mapped &&
+              (link.agent === "claude" || link.agent === "pi") &&
+              !samePath(this.files.canonical(session.cwd), this.files.canonical(mapped))) {
+            sourceFile = session.file;
+          }
+          if (sourceFile || (this.outdated(thread, link) && !(detailed && this.available(link.agent)))) {
+            replaces = link;
+            link = undefined;
+          } else if (missingNativeChat) {
+            if (!this.canOpen(link.agent)) continue;
+          } else if (isSavedDirty && session && !link.chatId && !link.opened) {
+            // Half-committed dirty link whose session exists: finalize cleanly (and open if wanted).
+          } else if ((!wantsChat && !detailed) || !session || link.opened || !this.canOpen(link.agent)) {
+            continue;
+          }
+        }
       }
       // Another thread stands for this conversation already.
       const holder = key === null ? undefined : this.linkByKey.get(key);
@@ -588,7 +704,7 @@ class Planner {
         agent: copy.agent,
         session: copy.session,
         listed: link !== undefined,
-        open: wantsChat && adopt,
+        open: wantsChat && adopt && !link?.opened,
         nativeHistory,
         sourceFile,
         replaces,
@@ -781,6 +897,11 @@ class Planner {
     // Without a chat, a title Orca cut from the first prompt is nobody's choice.
     const orcaTitle = session.chatId !== null || session.named ? session.title : thread.title;
     if (thread.title === orcaTitle) {
+      if (link.title === null && !this.recovered.has(link) && link.from === "t3" &&
+          session.chatId !== null && this.toOrca) {
+        this.steps.push({ do: "orca.renameChat", link, chatId: session.chatId, title: thread.title });
+        return;
+      }
       link.title = thread.title;
       return;
     }
@@ -827,7 +948,13 @@ class Planner {
     if (link.t3Seen === "") link.t3Seen = t3Revision;
     const upgrade = link.kind === "text" && link.from === "t3" && link.file &&
       thread.mixed && thread.runs?.length && link.textVersion !== 2;
-    const t3Moved = t3Revision !== link.t3Seen || upgrade;
+    const polluted =
+      link.kind === "copy" &&
+      link.from === "t3" &&
+      link.agent === "antigravity" &&
+      t3Revision !== "" &&
+      Boolean(this.files.pollutedCopy?.(link));
+    const t3Moved = t3Revision !== link.t3Seen || upgrade || polluted;
     if (link.from === "t3") {
       if (!t3Moved || !this.toOrca) return;
       if (orcaMoved || !this.files.untouched(link)) return this.skip(CONTINUED);

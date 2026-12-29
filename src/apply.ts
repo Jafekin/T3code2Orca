@@ -91,11 +91,11 @@ export async function applyPlan(
   // cursor and will be picked up again without creating another tab.
   if (histories.length && !context.signal.aborted) {
     const byThread = new Map(context.links.threads.map((link) => [link.t3, link]));
-    const jobs = histories.flatMap(({ thread, refreshPath }) => {
+    const jobs = histories.flatMap(({ thread, refreshPath, backfill }) => {
       if (failedCopies.has(thread.id)) return [];
       const link = byThread.get(thread.id);
       const parent = thread.fork && byThread.get(thread.fork.parentThreadId);
-      return link?.history ? [{ thread, link, parent, refreshPath }] : [];
+      return link && (link.history || backfill) ? [{ thread, link, parent, refreshPath, backfill }] : [];
     });
     const results = jobs.length && context.writeHistory
       ? await context.writeHistory(jobs).catch((error: unknown) =>
@@ -259,11 +259,11 @@ class Run {
     };
     const commitLink = () => {
       if (!isNew) return;
-      if (step.replaces) this.retire(step.replaces, note);
+      if (step.replaces) this.retire(step.replaces, note, link);
       if (!this.links.threads.includes(link)) this.links.threads.push(link);
     };
 
-    if (isNew && !step.listed) await this.write(link, thread, path);
+    if (isNew && !step.listed) await this.write(link, thread, path, step.replaces);
     if (!step.open && !step.nativeHistory) {
       if (step.worktree === "own" && !workspace.main) await this.dressUp(workspace, thread, link);
       link.title ??= thread.title;
@@ -322,10 +322,11 @@ class Run {
   }
 
   /** Forgets the copy a full one replaced, and removes it while it is just what this tool wrote. */
-  private retire(old: ThreadLink, note: Note): void {
+  private retire(old: ThreadLink, note: Note, replacement?: ThreadLink): void {
     const index = this.links.threads.indexOf(old);
     if (index >= 0) this.links.threads.splice(index, 1);
     if (old.kind !== "copy" || old.written === undefined) return;
+    if (replacement && replacement.kind === "copy" && replacement.session === old.session) return;
     if (!removeCopy(old.session, old.written)) {
       note("its earlier Antigravity copy was used since, so it stays in Session History");
     }
@@ -350,7 +351,12 @@ class Run {
   }
 
   /** Writes or renews the files Orca gets a conversation from. */
-  private async write(link: ThreadLink, thread: T3Thread, cwd: string): Promise<void> {
+  private async write(
+    link: ThreadLink,
+    thread: T3Thread,
+    cwd: string,
+    replaces?: ThreadLink | null,
+  ): Promise<void> {
     const { session: id, agent } = link;
     const { title, branch } = thread;
     if (link.kind === "relocated") {
@@ -366,13 +372,20 @@ class Run {
       const { baseDir } = this.t3.connection;
       const from = baseDir && findInT3(baseDir, id);
       if (!from) throw new Error("T3 Code no longer has this conversation's files.");
-      const made = await copyConversation({ from, id, title, cwd, replace: link.written });
+      const replace =
+        link.written ?? (replaces?.kind === "copy" && replaces.session === id ? replaces.written : undefined);
+      const made = await copyConversation({ from, id, title, cwd, replace });
       Object.assign(link, { written: made.copy, t3Seen: made.original, orcaSeen: "" });
       return;
     }
     if (!isPortableAgent(agent)) throw new Error(`Cannot write a ${agent} session.`);
     const messages = await this.t3.messages(thread.id, thread.runs);
     if (messages.length === 0) throw new Error("The thread has no messages to copy.");
+    if (!link.file && replaces?.kind === "text" && replaces.session === id && replaces.file &&
+        messagesStamp(replaces.file) === replaces.written) {
+      link.file = replaces.file;
+      link.written = replaces.written;
+    }
     if (link.file && messagesStamp(link.file) !== link.written) {
       throw new Error("The copy was continued in Orca just now, so it was left as it is.");
     }

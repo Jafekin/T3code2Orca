@@ -13,6 +13,7 @@ import type {
   T3Thread,
   ThreadLink,
 } from "../src/model.ts";
+import { collectAntigravityWarnings } from "../src/main.ts";
 import { PathMap } from "../src/pathmap.ts";
 import {
   makePlan,
@@ -21,6 +22,7 @@ import {
   type PlanOptions,
   type Step,
 } from "../src/plan.ts";
+import { formatPlan } from "../src/report.ts";
 
 const NOW = Date.parse("2026-12-22T00:00:00Z");
 const daysAgo = (days: number) => new Date(NOW - days * 86400e3).toISOString();
@@ -812,4 +814,285 @@ test("other messages next to a T3 mixed session cannot trigger a scan of earlier
   const orca = { sessions: [session(), session({ agent: "codex", id: "previous" }), session({ id: "other" })] };
   const { steps } = plan({ to: ["orca-to-t3"], orca, t3 });
   assert.equal(only(steps, "t3.addThread").session.id, "other");
+});
+
+describe("v0.2.1 self-healing and Notes display", () => {
+  const to: Direction[] = ["t3-to-orca"];
+
+  test("renders Notes and Antigravity preflight warnings even when plan has no steps (Nothing to do.)", () => {
+    const t3Side: T3Side = {
+      local: true,
+      label: "t3",
+      projects: [project()],
+      threads: [thread({ driver: "antigravity", settled: true })],
+    };
+    const orcaSide: OrcaSide = {
+      label: "orca",
+      repos: [repo()],
+      workspaces: [workspace()],
+      sessions: [session({ agent: "antigravity", chatId: "c1" })],
+      agents: ["claude", "codex"],
+    };
+    const savedLinks: Links = {
+      projects: [{ t3: "p", orca: "r", title: "App" }],
+      threads: [link({ agent: "antigravity", kind: "copy", chatId: "c1", opened: true })],
+    };
+    const map = new PathMap([], true);
+    const built = makePlan(
+      t3Side,
+      orcaSide,
+      savedLinks,
+      map,
+      {
+        directions: new Set(to),
+        projects: [],
+        since: null,
+        sessionsSince: NOW - 30 * 86400e3,
+        open: "active",
+        archived: false,
+        prefer: "t3",
+        textOnly: false,
+        textAgent: "claude",
+        now: NOW,
+      },
+      {
+        canonical: (p) => p,
+        folder: () => ({ exists: true, git: true }),
+        privateStamp: () => "1",
+        untouched: () => true,
+        textId: (id) => `text-${id}`,
+        importedId: (entry) => `imported-${entry.id}`,
+        chatBlocker: () => null,
+      },
+    );
+    assert.deepEqual(built.steps, []);
+    const warnings = collectAntigravityWarnings(built, t3Side, orcaSide, savedLinks, map);
+    assert.ok(warnings.length > 0);
+    built.notices.push(...warnings);
+    const formatted = formatPlan(built, false);
+    assert.match(formatted, /Notes/);
+    assert.match(formatted, /Antigravity CLI \(agy\) is not installed/);
+  });
+
+  test("repairs persisted title: null dirty links (missing target, unopened session, and open chat) idempotently", () => {
+    // 1. Half-committed dirty link whose target session is missing from Orca -> replaces cleanly.
+    const dirtyMissing = link({ title: null, opened: undefined, chatId: undefined });
+    const healMissing = plan({
+      to,
+      t3: { threads: [thread({ settled: true })] },
+      orca: { sessions: [] },
+      links: { threads: [dirtyMissing] },
+    });
+    const addMissing = only(healMissing.steps, "orca.addThread");
+    assert.equal(addMissing.replaces, dirtyMissing);
+
+    // 2. Half-committed dirty link whose target session exists without chat -> finalizes cleanly.
+    const dirtyUnopened = link({ title: null, opened: undefined, chatId: undefined });
+    const healUnopened = plan({
+      to,
+      t3: { threads: [thread({ settled: true })] },
+      orca: { sessions: [session({ chatId: null })] },
+      links: { threads: [dirtyUnopened] },
+    });
+    const addUnopened = only(healUnopened.steps, "orca.addThread");
+    assert.equal(addUnopened.listed, true);
+    assert.equal(addUnopened.open, false);
+
+    // 3. Half-committed dirty link with existing chatId -> renames chat to persist title.
+    const dirtyChat = link({ title: null, opened: true, chatId: "c1" });
+    const healChat = plan({
+      to,
+      t3: { threads: [thread({ title: "Fix it" })] },
+      orca: { sessions: [session({ chatId: "c1", title: "Fix it" })] },
+      links: { threads: [dirtyChat] },
+    });
+    assert.equal(only(healChat.steps, "orca.renameChat").title, "Fix it");
+
+    // 4. Once healed (`title` set), a repeat run is completely idempotent (0 steps).
+    const clean = link({ title: "Fix it", opened: true, chatId: "c1" });
+    const repeat = plan({
+      to,
+      t3: { threads: [thread({ title: "Fix it" })] },
+      orca: { sessions: [session({ chatId: "c1", title: "Fix it" })] },
+      links: { threads: [clean] },
+    });
+    assert.deepEqual(repeat.steps, []);
+  });
+
+  test("incrementally refreshes polluted already-linked Antigravity copies and is idempotent afterward", () => {
+    const agyThread = thread({ driver: "antigravity", settled: true });
+    const agySession = session({ agent: "antigravity", chatId: null });
+    const saved = link({
+      agent: "antigravity",
+      kind: "copy",
+      opened: undefined,
+      written: "copy-stamp",
+      t3Seen: "src-stamp",
+      orcaSeen: "2",
+    });
+
+    const polluted = plan({
+      to,
+      t3: { threads: [agyThread] },
+      orca: { sessions: [agySession], agents: ["antigravity", "claude"] },
+      links: { threads: [structuredClone(saved)] },
+      files: {
+        privateStamp: () => "src-stamp",
+        untouched: () => true,
+        pollutedCopy: () => true,
+      },
+    });
+    assert.equal(only(polluted.steps, "orca.refresh").thread.id, "t");
+
+    // After sanitization, pollutedCopy returns false => repeat run plans nothing.
+    const clean = plan({
+      to,
+      t3: { threads: [agyThread] },
+      orca: { sessions: [agySession], agents: ["antigravity", "claude"] },
+      links: { threads: [structuredClone(saved)] },
+      files: {
+        privateStamp: () => "src-stamp",
+        untouched: () => true,
+        pollutedCopy: () => false,
+      },
+    });
+    assert.deepEqual(clean.steps, []);
+  });
+
+  test("downgrades existing zombie Antigravity copies to textAgent when agy is unavailable (or notices if none)", () => {
+    const agyThread = thread({ driver: "antigravity", settled: true });
+    const agySession = session({ agent: "antigravity", chatId: null });
+    const zombie = link({
+      agent: "antigravity",
+      kind: "copy",
+      opened: undefined,
+      chatId: undefined,
+      written: "copy-stamp",
+    });
+
+    // With textAgent (claude) available -> replaces zombie copy with readable claude text copy.
+    const healed = plan({
+      to,
+      t3: { threads: [agyThread] },
+      orca: { sessions: [agySession], agents: ["claude", "codex"] },
+      links: { threads: [zombie] },
+      options: { textAgent: "claude" },
+    });
+    const step = only(healed.steps, "orca.addThread");
+    assert.deepEqual([step.kind, step.agent, step.session, step.replaces], ["text", "claude", "text-t", zombie]);
+
+    // After replacement with claude text link -> repeat run is idempotent.
+    const repeat = plan({
+      to,
+      t3: { threads: [agyThread] },
+      orca: { sessions: [session({ agent: "claude", id: "text-t", chatId: null })], agents: ["claude", "codex"] },
+      links: { threads: [link({ agent: "claude", kind: "text", session: "text-t", opened: undefined })] },
+      options: { textAgent: "claude" },
+    });
+    assert.deepEqual(repeat.steps, []);
+
+    // With neither agy nor textAgent -> emits actionable notice instead of silently pretending nothing is wrong.
+    const noFallback = plan({
+      to,
+      t3: { threads: [agyThread] },
+      orca: { sessions: [agySession], agents: [] },
+      links: { threads: [structuredClone(zombie)] },
+      options: { textAgent: null },
+    });
+    assert.deepEqual(noFallback.steps, []);
+    assert.ok(noFallback.notices.some((n) => /Antigravity CLI \(agy\) is not installed/.test(n)));
+  });
+
+  test("--native-history backfills empty-DB links and untouched v0.2.1 chats (including side chats) idempotently", () => {
+    const runs = [{
+      id: "run-1", ordinal: 1, driver: "claudeAgent", instanceId: "claude",
+      model: "claude-sonnet", effort: null, session: 0, status: "completed",
+      startedAt: daysAgo(2), completedAt: daysAgo(1),
+    }];
+    const parentThread = thread({ id: "t-parent", nativeId: "n-parent", title: "Parent", runs });
+    const sideThread = thread({
+      id: "t-side", nativeId: "n-side", title: "Side", runs,
+      fork: { parentThreadId: "t-parent", sideChat: true, sourceRunId: "run-1", sourceOrdinal: 1 },
+    });
+
+    // Case A: linux-host-a scenario — links exist with opened: true, but agent-session-domain.db has 0 rows (chatId: null).
+    const emptyDbLink = link({ t3: "t-parent", session: "n-parent", opened: true, chatId: "stale-id" });
+    const emptyDbPlan = plan({
+      to,
+      options: { nativeHistory: true },
+      t3: { threads: [parentThread] },
+      orca: { sessions: [session({ id: "n-parent", chatId: null })] },
+      links: { threads: [emptyDbLink] },
+    });
+    assert.deepEqual(does(emptyDbPlan.steps), ["orca.addThread", "orca.history"]);
+    const adoptStep = emptyDbPlan.steps[0]!;
+    assert.ok(adoptStep.do === "orca.addThread");
+    assert.equal(adoptStep.listed, true);
+    assert.equal(adoptStep.nativeHistory, true);
+    assert.equal(adoptStep.open, false);
+
+    // Case B: linux-host-b scenario — v0.2.1 created untouched Orca chats without link.history (parent + side chat).
+    const parentV021 = link({ t3: "t-parent", session: "n-parent", title: "Parent", chatId: "chat-p", opened: true });
+    const sideV021 = link({ t3: "t-side", session: "n-side", title: "Side", chatId: "chat-s", opened: true });
+    const backfillPlan = plan({
+      to,
+      options: { nativeHistory: true },
+      t3: { threads: [parentThread, sideThread] },
+      orca: {
+        sessions: [
+          session({ id: "n-parent", title: "Parent", chatId: "chat-p", journalRevision: "ep-1:2" }),
+          session({ id: "n-side", title: "Side", chatId: "chat-s", journalRevision: "ep-2:2" }),
+        ],
+      },
+      links: { threads: [parentV021, sideV021] },
+      files: { canBackfillHistory: () => true },
+    });
+    assert.deepEqual(does(backfillPlan.steps), ["orca.history", "orca.history"]);
+    assert.ok(backfillPlan.steps[0]!.do === "orca.history" && backfillPlan.steps[0]!.backfill?.chatId === "chat-p");
+    assert.ok(backfillPlan.steps[1]!.do === "orca.history" && backfillPlan.steps[1]!.backfill?.chatId === "chat-s");
+
+    // Once history + fork are installed, a repeat run is completely idempotent (0 steps).
+    const afterBackfill = plan({
+      to,
+      options: { nativeHistory: true },
+      t3: { threads: [parentThread, sideThread] },
+      orca: {
+        sessions: [
+          session({ id: "n-parent", title: "Parent", chatId: "chat-p", journalRevision: "ep-1:4" }),
+          session({ id: "n-side", title: "Side", chatId: "chat-s", journalRevision: "ep-2:4" }),
+        ],
+      },
+      links: {
+        threads: [
+          link({
+            t3: "t-parent", session: "n-parent", title: "Parent", chatId: "chat-p", opened: true,
+            history: { chatId: "chat-p", source: "claude:n-parent", seen: parentThread.updatedAt, cursor: { epoch: "ep-1", sequence: 4 } },
+          }),
+          link({
+            t3: "t-side", session: "n-side", title: "Side", chatId: "chat-s", opened: true,
+            history: { chatId: "chat-s", source: "claude:n-side", seen: sideThread.updatedAt, cursor: { epoch: "ep-2", sequence: 4 } },
+            fork: {
+              ...sideThread.fork!, chatId: "chat-s", workspaceId: "w",
+              parentChatId: "chat-p", parentWorkspaceId: "w",
+              sourceItemId: "item-1", sourceMessage: 2,
+              inheritedMessages: 0, childBoundary: { kind: "start" },
+            },
+          }),
+        ],
+      },
+    });
+    assert.deepEqual(afterBackfill.steps, []);
+
+    // A chat that already has user activity in Orca is skipped cleanly instead of failing apply.
+    const usedPlan = plan({
+      to,
+      options: { nativeHistory: true },
+      t3: { threads: [parentThread] },
+      orca: { sessions: [session({ id: "n-parent", title: "Parent", chatId: "chat-p", journalRevision: "ep-1:2" })] },
+      links: { threads: [link({ t3: "t-parent", session: "n-parent", title: "Parent", chatId: "chat-p", opened: true })] },
+      files: { canBackfillHistory: () => false },
+    });
+    assert.deepEqual(usedPlan.steps, []);
+    assert.ok(usedPlan.skipped.some((reason) => /user activity/.test(reason)));
+  });
 });

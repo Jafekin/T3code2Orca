@@ -40,34 +40,85 @@ function isRunnableFile(path: string): boolean {
   }
 }
 
+function resolveRuntimeNodeHint(
+  hint: string,
+  templateDir: string,
+  runtimeRoots: readonly string[],
+): string | null {
+  const target = hint.trim();
+  if (!target) return null;
+  const direct = isAbsolute(target) ? target : resolve(templateDir, target);
+  if (isRunnableFile(direct)) return direct;
+  // Orca's headless installer writes a 64-char SHA (or `node-<sha>`) into `.runtime-node`,
+  // pointing to `<remoteBase>/runtimes/node-<sha>/bin/node`.
+  const dirNames = target.startsWith("node-") ? [target] : [`node-${target}`, target];
+  for (const runtimes of runtimeRoots) {
+    for (const dirName of dirNames) {
+      const candidate = join(runtimes, dirName, "bin", "node");
+      if (isRunnableFile(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
 /** Finds the Node binary shipped beside a headless Linux `orcad` install, or falls back to `node`. */
-function findBundledNode(templateDir: string, fallbackNode = process.execPath): string {
-  // 1. `.runtime-node` marker written by Orca's headless server installer.
+function findBundledNode(
+  templateDir: string,
+  fallbackNode = process.execPath,
+  home = homedir(),
+): string {
+  const remoteBase = join(home, ".orca-remote");
+  const runtimeRoots = [...new Set([
+    join(templateDir, "..", "runtimes"),
+    join(templateDir, "..", "..", "runtimes"),
+    join(remoteBase, "runtimes"),
+  ].map((dir) => resolve(dir)))];
+
+  // 1. `.runtime-node` marker written by Orca's headless server installer (path or runtime SHA).
   const marker = join(templateDir, ".runtime-node");
   if (existsSync(marker)) {
     try {
-      const target = readFileSync(marker, "utf8").trim();
-      if (target) {
-        const candidate = isAbsolute(target) ? target : resolve(templateDir, target);
-        if (isRunnableFile(candidate)) return candidate;
-      }
+      const found = resolveRuntimeNodeHint(readFileSync(marker, "utf8"), templateDir, runtimeRoots);
+      if (found) return found;
     } catch {
       // Fall through.
     }
   }
-  // 2. Sibling `runtimes/node-*/bin/node` or local `bin/node` / `node`.
+
+  // 2. `runtimeNode` hint inside `orcad-active.json` (in sibling or `~/.orca-remote`).
+  for (const pointerDir of [...new Set([resolve(dirname(templateDir)), resolve(remoteBase)])]) {
+    const pointer = readJson<Record<string, unknown>>(join(pointerDir, "orcad-active.json"));
+    const runtimeNode = pointer?.["runtimeNode"];
+    if (typeof runtimeNode === "string") {
+      const found = resolveRuntimeNodeHint(runtimeNode, templateDir, runtimeRoots);
+      if (found) return found;
+    }
+  }
+
+  // 3. Local `bin/node` or `node` inside `templateDir`.
   for (const direct of [join(templateDir, "bin", "node"), join(templateDir, "node")]) {
     if (isRunnableFile(direct)) return direct;
   }
-  const runtimes = join(templateDir, "..", "runtimes");
-  if (existsSync(runtimes)) {
+
+  // 4. Sibling or `~/.orca-remote/runtimes/node-*/bin/node` (newest mtime, then name desc).
+  for (const runtimes of runtimeRoots) {
+    if (!existsSync(runtimes)) continue;
     try {
       const dirs = readdirSync(runtimes)
         .filter((name) => name.startsWith("node-"))
-        .sort()
-        .reverse();
+        .map((name) => {
+          const full = join(runtimes, name);
+          try {
+            const stat = statSync(full);
+            return stat.isDirectory() ? { name, full, mtimeMs: stat.mtimeMs } : null;
+          } catch {
+            return null;
+          }
+        })
+        .filter((entry): entry is { name: string; full: string; mtimeMs: number } => entry !== null)
+        .sort((a, b) => b.mtimeMs - a.mtimeMs || b.name.localeCompare(a.name));
       for (const dir of dirs) {
-        const candidate = join(runtimes, dir, "bin", "node");
+        const candidate = join(dir.full, "bin", "node");
         if (isRunnableFile(candidate)) return candidate;
       }
     } catch {
@@ -99,6 +150,7 @@ export function resolveManagedLaunch(input: {
   runtimeDir: string;
   platform?: NodeJS.Platform;
   nodePath?: string;
+  home?: string;
 }): ManagedLaunchSpec {
   const platform = input.platform ?? process.platform;
   const { templateDir, profileDir, runtimeDir } = input;
@@ -141,7 +193,7 @@ export function resolveManagedLaunch(input: {
     };
   }
 
-  const nodeRunner = findBundledNode(templateDir, input.nodePath ?? process.execPath);
+  const nodeRunner = findBundledNode(templateDir, input.nodePath ?? process.execPath, input.home);
   return {
     command: nodeRunner,
     args: orcadArgs,

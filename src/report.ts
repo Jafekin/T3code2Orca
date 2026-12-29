@@ -181,7 +181,8 @@ function describe(step: Step): { group: string; text: string } {
   }
 }
 
-export function printPlan(plan: Plan, verbose: boolean): void {
+export function formatPlan(plan: Plan, verbose: boolean): string {
+  const out: string[] = [];
   const groups = new Map<string, string[]>();
   for (const step of plan.steps) {
     const description = describeStep(step);
@@ -189,20 +190,25 @@ export function printPlan(plan: Plan, verbose: boolean): void {
     groups.set(group, [...(groups.get(group) ?? []), formatStep(description)]);
   }
   for (const [group, lines] of groups) {
-    console.log(`\n${bold(group)}`);
+    out.push(`\n${bold(group)}`);
     const shown = verbose ? lines : lines.slice(0, LINES_PER_GROUP);
-    for (const line of shown) console.log(`  ${line}`);
+    for (const line of shown) out.push(`  ${line}`);
     if (shown.length < lines.length) {
-      console.log(dim(`  … and ${lines.length - shown.length} more (--verbose lists all)`));
+      out.push(dim(`  … and ${lines.length - shown.length} more (--verbose lists all)`));
     }
   }
   if (plan.skipped.size > 0) {
-    console.log(`\n${bold("Left alone")}`);
-    for (const [reason, count] of plan.skipped) console.log(`  ${count} × ${reason}`);
+    out.push(`\n${bold("Left alone")}`);
+    for (const [reason, count] of plan.skipped) out.push(`  ${count} × ${reason}`);
   }
   if (plan.notices.length > 0) {
-    console.log(`\n${bold("Notes")}`);
-    for (const message of plan.notices) console.log(`  ${yellow("!")} ${message}`);
+    out.push(`\n${bold("Notes")}`);
+    for (const message of plan.notices) out.push(`  ${yellow("!")} ${message}`);
   }
-  console.log("");
+  out.push("");
+  return out.join("\n");
+}
+
+export function printPlan(plan: Plan, verbose: boolean): void {
+  console.log(formatPlan(plan, verbose));
 }

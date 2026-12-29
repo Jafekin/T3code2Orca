@@ -4,10 +4,10 @@ import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import {
   chmodSync, constants, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync,
-  readFileSync, readdirSync, rmSync, statSync, writeFileSync,
+  readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { Worker } from "node:worker_threads";
@@ -77,6 +77,90 @@ function resolveWriterInDir(dir: string): NativeBundle | null {
 }
 
 const naturalDesc = new Intl.Collator("en", { numeric: true });
+
+const ACTIVE_POINTER_FIELDS = [
+  "active",
+  "dir",
+  "path",
+  "orcadDir",
+  "activeDir",
+  "bundleDir",
+  "templateDir",
+  "version",
+  "activeVersion",
+  "previous",
+] as const;
+
+function resolveRemoteSlot(remoteDir: string, value: unknown): NativeBundle | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const candidates = isAbsolute(trimmed)
+    ? [trimmed]
+    : trimmed.startsWith("orcad-")
+      ? [join(remoteDir, trimmed)]
+      : [join(remoteDir, `orcad-${trimmed}`), resolve(remoteDir, trimmed)];
+  for (const dir of candidates) {
+    const found = resolveWriterInDir(dir);
+    if (found) return found;
+  }
+  return null;
+}
+
+/**
+ * Locates an `orcad` bundle inside an `~/.orca-remote` directory:
+ * 1. Follows `orcad-active.json` (preferring `active` / path / version fields, falling back to `previous`).
+ * 2. Scans `orcad-*` subdirectories, preferring `.install-complete` and newest mtime/version.
+ * 3. Falls back to bounded scan inside `remoteDir`.
+ */
+function findInOrcaRemote(remoteDir: string): NativeBundle | null {
+  try {
+    if (!statSync(remoteDir).isDirectory()) return null;
+  } catch {
+    return null;
+  }
+  const pointer = readJson<Record<string, unknown>>(join(remoteDir, "orcad-active.json"));
+  if (pointer && typeof pointer === "object" && !Array.isArray(pointer)) {
+    for (const field of ACTIVE_POINTER_FIELDS) {
+      const found = resolveRemoteSlot(remoteDir, pointer[field]);
+      if (found) return found;
+    }
+  }
+  let entries: string[];
+  try {
+    entries = readdirSync(remoteDir);
+  } catch {
+    return null;
+  }
+  const slots: { name: string; path: string; complete: number; mtimeMs: number }[] = [];
+  for (const name of entries) {
+    if (!name.startsWith("orcad-")) continue;
+    const child = join(remoteDir, name);
+    try {
+      const stat = statSync(child);
+      if (!stat.isDirectory()) continue;
+      slots.push({
+        name,
+        path: child,
+        complete: existsSync(join(child, ".install-complete")) ? 1 : 0,
+        mtimeMs: stat.mtimeMs,
+      });
+    } catch {
+      continue;
+    }
+  }
+  slots.sort(
+    (a, b) =>
+      b.complete - a.complete ||
+      b.mtimeMs - a.mtimeMs ||
+      naturalDesc.compare(b.name, a.name),
+  );
+  for (const slot of slots) {
+    const found = resolveWriterInDir(slot.path);
+    if (found) return found;
+  }
+  return scanForWriter(remoteDir, 2);
+}
 
 /** Bounded breadth-first scan for `journal-sql-worker-entry.js` inside headless Orca install trees. */
 function scanForWriter(root: string, maxDepth = 3): NativeBundle | null {
@@ -185,8 +269,21 @@ export function findNativeBundle(options: BundleSearchOptions = {}): NativeBundl
     }
   }
 
-  // 5. Orca data / headless server installation directories (~/.orca, ~/.local/share/Orca, etc.).
+  // 5. Headless Orca remote installations (~/.orca-remote/orcad-* with orcad-active.json)
+  //    and Orca data / server directories (~/.orca, ~/.local/share/Orca, etc.).
   const dataDirs = orcaDataDirs(undefined, { platform, home, env: vars });
+  const remoteRoots = [
+    join(home, ".orca-remote"),
+    ...dataDirs.map((dir) => join(dir, ".orca-remote")),
+  ];
+  const seenRemote = new Set<string>();
+  for (const remoteDir of remoteRoots) {
+    const resolved = resolve(remoteDir);
+    if (seenRemote.has(resolved)) continue;
+    seenRemote.add(resolved);
+    const found = findInOrcaRemote(resolved);
+    if (found) return found;
+  }
   const headlessRoots = [
     ...dataDirs,
     join(home, ".orca"),
@@ -224,21 +321,59 @@ export function findNativeBundle(options: BundleSearchOptions = {}): NativeBundl
   return null;
 }
 
+/**
+ * Returns true when `filePath` cannot be modified by other non-root users:
+ * - If the file itself is not world-writable (`(mode & 0o002) === 0`), returns true.
+ * - If it is world-writable (e.g. `0666` unpacked from an Orca tarball), returns true only
+ *   when the real file is owned by the current user or root AND at least one ancestor directory
+ *   is private (`(mode & 0o077) === 0`, e.g. `0700`) owned by the current user or root, with
+ *   every intermediate directory between that private ancestor and the file owned by the current
+ *   user or root and not world-writable.
+ */
+export function isWritableFileContained(
+  filePath: string,
+  options: { uid?: number; stopAt?: string } = {},
+): boolean {
+  const real = realpathSync(filePath);
+  const stat = statSync(real);
+  if ((stat.mode & 0o002) === 0) return true;
+  const myUid = options.uid ??
+    (typeof process.geteuid === "function"
+      ? process.geteuid()
+      : typeof process.getuid === "function"
+        ? process.getuid()
+        : null);
+  const isTrustedOwner = (uid: number): boolean => uid === 0 || (myUid !== null && uid === myUid);
+  if (!isTrustedOwner(stat.uid)) return false;
+  const stopAt = options.stopAt ? realpathSync(options.stopAt) : null;
+  let cur = dirname(real);
+  for (;;) {
+    const dirStat = statSync(cur);
+    if (!isTrustedOwner(dirStat.uid) || (dirStat.mode & 0o002) !== 0) return false;
+    if ((dirStat.mode & 0o077) === 0) return true;
+    if (stopAt && cur === stopAt) return false;
+    const parent = dirname(cur);
+    if (parent === cur) return false;
+    cur = parent;
+  }
+}
+
 function verifyNativeWriter(bundle: NativeBundle): void {
-  const stat = statSync(bundle.writer);
+  const realWriter = realpathSync(bundle.writer);
+  const stat = statSync(realWriter);
   if (!stat.isFile()) {
     throw new UserError(
       `Orca journal writer at ${bundle.writer} is not a regular file.`,
       "Run without --native-history for a portable migration.",
     );
   }
-  if (process.platform !== "win32" && (stat.mode & 0o002) !== 0) {
+  if (process.platform !== "win32" && !isWritableFileContained(realWriter)) {
     throw new UserError(
       `Refusing to run world-writable Orca journal writer at ${bundle.writer}.`,
-      "Fix its permissions or run without --native-history for a portable migration.",
+      "Move it inside a private (0700) directory, fix its permissions, or run without --native-history for a portable migration.",
     );
   }
-  const bytes = readFileSync(bundle.writer);
+  const bytes = readFileSync(realWriter);
   const digest = createHash("sha256").update(bytes).digest("hex");
   if (VERIFIED_WRITER_SHA256.has(digest)) return;
   const text = bytes.toString("utf8");
@@ -289,11 +424,57 @@ export function requireStopped(dir: string, startingRuntime = false): void {
   }
 }
 
+export interface HistoryBackfill {
+  chatId: string;
+  source: string | null;
+  cursor: { epoch: string; sequence: number };
+}
+
 export interface HistoryJob {
   thread: T3Thread;
   link: ThreadLink;
   parent?: ThreadLink;
   refreshPath?: string;
+  backfill?: HistoryBackfill;
+}
+
+/**
+ * Checks whether an existing Orca chat (e.g. from an earlier non-native migration) is still an
+ * untouched adopted session in `agent-session-domain.db` that can safely receive backfilled
+ * native history offline.
+ */
+export function isBackfillableNativeChat(
+  orcaDataDir: string,
+  link: ThreadLink,
+  chatId: string,
+): boolean {
+  const file = join(orcaDataDir, DATABASE);
+  if (!existsSync(file)) return false;
+  try {
+    return read(file, (db) => {
+      const row = db.prepare(`
+        SELECT json_extract(a.record_json, '$.provider') AS agent,
+               json_extract(a.record_json, '$.forkedFrom') AS fork,
+               json_extract(a.record_json, '$.providerHandleChain[0].handle') AS handle
+          FROM journal_chat_state j JOIN agent_session_records a USING(session_id)
+         WHERE j.session_id = ?
+           AND json_extract(a.record_json, '$.location.executionHostId') = 'local'
+           AND json_extract(a.record_json, '$.providerSwitchedAtFence') IS NULL
+           AND json_array_length(a.record_json, '$.providerHandleChain') = 1
+           AND json_extract(a.record_json, '$.providerHandleChain[0].origin') = 'adopted'
+           AND NOT EXISTS (SELECT 1 FROM journal_submission_attempts x WHERE x.session_id = j.session_id)
+           AND NOT EXISTS (SELECT 1 FROM journal_queue_cards x WHERE x.session_id = j.session_id)
+           AND NOT EXISTS (SELECT 1 FROM journal_send_receipts x WHERE x.session_id = j.session_id)
+      `).get(chatId);
+      if (!row || !row.handle || row.agent !== link.agent || row.fork) return false;
+      const handle = JSON.parse(String(row.handle));
+      const id = handle.threadId ?? handle.sessionId ?? handle.nativeId;
+      return typeof id === "string" &&
+        conversationKey(link.agent, id) === conversationKey(link.agent, link.session);
+    });
+  } catch {
+    return false;
+  }
 }
 
 /** The shell is ordered by activity. A child may precede its parent and grandparent. */
@@ -334,8 +515,8 @@ function read<T>(path: string, fn: (db: DatabaseSync) => T): T {
 
 /** Check the actual provider, native id, ownership, idle state, revision and submissions. Even
  * one failed or queued send belongs to the user. A matching title or message count is insufficient. */
-function targetOf(file: string, link: ThreadLink): Target {
-  const history = link.history;
+function targetOf(file: string, link: ThreadLink, backfill?: HistoryBackfill): Target {
+  const history = link.history ?? backfill;
   if (!history || history.chatId !== link.chatId || link.from !== "t3") {
     throw new Error("This tool did not create that chat. Kept its history.");
   }
@@ -400,8 +581,10 @@ function parentAnchor(
   }
   if (!fork) return {};
   const id = parent?.chatId;
+  const parentHistoryChatId =
+    parent?.history?.chatId ?? (parent && results.get(parent.t3)?.count ? id : undefined);
   if (!parent || !id || parent.t3 !== fork.parentThreadId || id === link.chatId ||
-      (parent.history?.chatId !== id && link.fork?.parentChatId !== id) ||
+      (parentHistoryChatId !== id && link.fork?.parentChatId !== id) ||
       (!parent.history?.seen && !results.get(parent.t3)?.count && !link.fork?.parentChatId)) {
     if (link.fork?.parentChatId) throw new Error("Cannot verify the existing parent. Kept its child intact.");
     return {};
@@ -589,7 +772,8 @@ export async function installHistory(
   const results = new Map<string, HistoryResult>();
   const outputs = new Set<string>();
   const changes: {
-    link: ThreadLink; seen: string; cursor: { epoch: string; sequence: number }; refresh?: Refresh; fork?: LinkedFork;
+    link: ThreadLink; seen: string; title: string; cursor: { epoch: string; sequence: number };
+    backfill?: HistoryBackfill; refresh?: Refresh; fork?: LinkedFork;
   }[] = [];
   let worker: Worker | undefined;
   try {
@@ -601,7 +785,7 @@ export async function installHistory(
     });
     await response(worker, "ready");
     for (const job of parentsFirst(jobs)) {
-      const { link, thread, refreshPath } = job;
+      const { link, thread, refreshPath, backfill } = job;
       signal.throwIfAborted();
       let target: Target;
       let items: JournalItem[];
@@ -614,7 +798,7 @@ export async function installHistory(
             !link.written || link.session !== thread.nativeId)) {
           throw new Error("Only a verified local Antigravity copy can receive native history.");
         }
-        target = targetOf(file, link);
+        target = targetOf(file, link, backfill);
         const keep: KeepOutput = (digest, text) => {
           const temp = join(stage, digest);
           if (!existsSync(temp)) writeFileSync(temp, text, { mode: 0o600, flag: "wx" });
@@ -649,7 +833,7 @@ export async function installHistory(
       if (fork) await writeFork(worker, file, fork);
       verify(file, target, items);
       for (const digest of pending) outputs.add(digest);
-      changes.push({ link, seen: thread.updatedAt, cursor, refresh, fork });
+      changes.push({ link, seen: thread.updatedAt, title: thread.title, cursor, backfill, refresh, fork });
       const switches = items.filter(({ body }) => body.kind === "status" && body.harnessSwitch).length;
       results.set(thread.id, { count: items.length, switches });
     }
@@ -694,8 +878,10 @@ export async function installHistory(
         "A provider changed during rollback. Check t3code2orca-backup and the imported transcripts.");
       throw error;
     }
-    for (const { link, seen, cursor, refresh, fork } of changes) {
-      Object.assign(link.history!, { seen, cursor });
+    for (const { link, seen, title, cursor, backfill, refresh, fork } of changes) {
+      if (link.history) Object.assign(link.history, { seen, cursor });
+      else if (backfill) link.history = { chatId: backfill.chatId, source: backfill.source, seen, cursor };
+      if (link.title === null) link.title = title;
       if (fork) link.fork = fork;
       if (refresh) Object.assign(link, { written: refresh.written, t3Seen: refresh.t3Seen, orcaSeen: "" });
     }
