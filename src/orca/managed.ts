@@ -22,12 +22,159 @@ const PROFILE = `(version 1)
 (deny file-write*)
 (allow file-write* (subpath (param "PROFILE")) (subpath (param "RUNTIME")) (subpath "/dev"))`;
 
+const MAX_STDERR_BYTES = 4096;
+const MAX_STDERR_SUMMARY_CHARS = 1024;
+const DEFAULT_LAUNCH_TIMEOUT_MS = 60_000;
+const STDERR_DRAIN_MS = 500;
+
 export interface ManagedLaunchSpec {
   command: string;
   args: string[];
   templateDir: string;
   providerExec: string | null;
   sandboxed: boolean;
+}
+
+export interface StagedManagedRuntime {
+  runtimeDir: string;
+  binDir: string;
+  tempDir: string;
+  runtimesLink: string | null;
+}
+
+export interface ManagedStartOptions {
+  templateDir?: string;
+  platform?: NodeJS.Platform;
+  nodePath?: string;
+  home?: string;
+  timeoutMs?: number;
+}
+
+function isDirectory(path: string): boolean {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function isTransientRuntimeEntry(name: string): boolean {
+  return (
+    name === "tmp" ||
+    name === "orcad.log" ||
+    name === "orcad-stop-receipts" ||
+    name.startsWith(".orcad-")
+  );
+}
+
+function appendRollingTail(current: Buffer, chunk: Buffer, maxBytes: number): Buffer {
+  if (chunk.length >= maxBytes) {
+    return Buffer.from(chunk.subarray(chunk.length - maxBytes));
+  }
+  const combined = current.length === 0 ? Buffer.from(chunk) : Buffer.concat([current, chunk]);
+  return combined.length > maxBytes
+    ? combined.subarray(combined.length - maxBytes)
+    : combined;
+}
+
+function formatStderrSummary(buf: Buffer): string {
+  if (buf.length === 0) return "";
+  const text = buf
+    .toString("utf8")
+    .replace(/^\uFFFD+/, "")
+    .replace(/\r\n/g, "\n")
+    .trim();
+  if (!text) return "";
+  if (text.length <= MAX_STDERR_SUMMARY_CHARS) return text;
+  const tail = text.slice(text.length - MAX_STDERR_SUMMARY_CHARS);
+  const newline = tail.indexOf("\n");
+  const trimmed = newline > 0 && newline < tail.length - 1 ? tail.slice(newline + 1) : tail;
+  return `...${trimmed.trimStart()}`;
+}
+
+function formatLaunchFailure(
+  exitCode: number | null,
+  signalCode: NodeJS.Signals | null,
+  stderrBuf: Buffer,
+): string {
+  const reason =
+    exitCode !== null
+      ? `exit ${exitCode}`
+      : signalCode
+        ? `signal ${signalCode}`
+        : "timed out waiting for orca-runtime.json";
+  const stderrSummary = formatStderrSummary(stderrBuf);
+  return stderrSummary
+    ? `Could not start the private Orca runtime (${reason}): ${stderrSummary}`
+    : `Could not start the private Orca runtime (${reason}).`;
+}
+
+async function waitForStderrDrain(closed: Promise<void>, ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  try {
+    await Promise.race([
+      closed,
+      new Promise<void>((resolveDone) => {
+        onAbort = () => resolveDone();
+        timer = setTimeout(onAbort, ms);
+        timer.unref();
+        signal?.addEventListener("abort", onAbort, { once: true });
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (onAbort) signal?.removeEventListener("abort", onAbort);
+  }
+}
+
+/**
+ * Stages a private `orcad` template into `<root>/orcad` so `orcad.js`'s relative
+ * `../runtimes/node-<sha>/bin/node` lookup resolves against `<root>/runtimes` (symlinked
+ * to the template's sibling `runtimes/` directory when present) without writing runtime
+ * artifacts back into the user's install slot.
+ */
+export function stageManagedRuntime(root: string, templateDir: string): StagedManagedRuntime {
+  const runtimeDir = join(root, "orcad");
+  const binDir = join(runtimeDir, "bin");
+  const tempDir = join(root, "tmp");
+  mkdirSync(binDir, { recursive: true });
+  mkdirSync(tempDir, { recursive: true });
+
+  let runtimesLink: string | null = null;
+  const siblingCandidates = [join(dirname(templateDir), "runtimes")];
+  try {
+    const realSibling = join(dirname(realpathSync(templateDir)), "runtimes");
+    if (!siblingCandidates.includes(realSibling)) siblingCandidates.push(realSibling);
+  } catch {
+    // Keep the lexical sibling candidate if templateDir cannot be realpath'd.
+  }
+  const sourceRuntimes = siblingCandidates.find((dir) => isDirectory(dir));
+  if (sourceRuntimes) {
+    runtimesLink = join(root, "runtimes");
+    symlinkSync(sourceRuntimes, runtimesLink, process.platform === "win32" ? "junction" : "dir");
+  }
+
+  for (const entry of readdirSync(templateDir)) {
+    if (isTransientRuntimeEntry(entry)) continue;
+    const from = join(templateDir, entry);
+    const to = join(runtimeDir, entry);
+    if (entry === "bin") {
+      // Merge template bin entries into our staged bin folder without colliding with `bin/`.
+      if (isDirectory(from)) {
+        for (const item of readdirSync(from)) {
+          const target = join(binDir, item);
+          if (!existsSync(target)) symlinkSync(join(from, item), target);
+        }
+      }
+      continue;
+    }
+    if (entry === "orcad.js") copyFileSync(from, to);
+    else symlinkSync(from, to);
+  }
+
+  return { runtimeDir, binDir, tempDir, runtimesLink };
 }
 
 function isRunnableFile(path: string): boolean {
@@ -148,12 +295,14 @@ export function resolveManagedLaunch(input: {
   templateDir: string;
   profileDir: string;
   runtimeDir: string;
+  sandboxRuntimeDir?: string;
   platform?: NodeJS.Platform;
   nodePath?: string;
   home?: string;
 }): ManagedLaunchSpec {
   const platform = input.platform ?? process.platform;
   const { templateDir, profileDir, runtimeDir } = input;
+  const sandboxRuntimeDir = input.sandboxRuntimeDir ?? runtimeDir;
   const orcadEntry = join(runtimeDir, "orcad.js");
   if (!existsSync(join(templateDir, "orcad.js"))) {
     throw new UserError(
@@ -182,7 +331,7 @@ export function resolveManagedLaunch(input: {
       command: "/usr/bin/sandbox-exec",
       args: [
         "-D", `PROFILE=${realpathSync(profileDir)}`,
-        "-D", `RUNTIME=${realpathSync(runtimeDir)}`,
+        "-D", `RUNTIME=${realpathSync(sandboxRuntimeDir)}`,
         "-p", PROFILE,
         macRunner,
         ...orcadArgs,
@@ -215,8 +364,13 @@ export class ManagedOrca {
     this.templateDir = templateDir;
   }
 
-  static async start(path: string | undefined, preview: boolean, signal: AbortSignal): Promise<ManagedOrca> {
-    const { bundleDir } = requireNativeWriter();
+  static async start(
+    path: string | undefined,
+    preview: boolean,
+    signal: AbortSignal,
+    options?: ManagedStartOptions,
+  ): Promise<ManagedOrca> {
+    const bundleDir = options?.templateDir ?? requireNativeWriter().bundleDir;
     const dir = resolve(resolveOrcaDataDir(path));
     requireStopped(dir, true);
     const root = mkdtempSync(join(tmpdir(), "t3o-"));
@@ -235,7 +389,7 @@ export class ManagedOrca {
           });
         }
       }
-      await server.launch(signal);
+      await server.launch(signal, options);
       return server;
     } catch (error) {
       await server.close();
@@ -243,56 +397,84 @@ export class ManagedOrca {
     }
   }
 
-  private async launch(signal: AbortSignal): Promise<void> {
-    const bin = join(this.root, "bin");
-    mkdirSync(bin);
+  private async launch(signal: AbortSignal, options?: ManagedStartOptions): Promise<void> {
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
-    const temp = join(this.root, "tmp");
-    mkdirSync(temp);
-    for (const entry of readdirSync(this.templateDir)) {
-      if (entry === "tmp") continue;
-      const from = join(this.templateDir, entry);
-      const to = join(this.root, entry);
-      if (entry === "bin") {
-        // Merge template bin entries into our staged bin folder without colliding with `bin/`.
-        if (statSync(from).isDirectory()) {
-          for (const item of readdirSync(from)) {
-            const target = join(bin, item);
-            if (!existsSync(target)) symlinkSync(join(from, item), target);
-          }
-        }
-        continue;
-      }
-      if (entry === "orcad.js") copyFileSync(from, to);
-      else symlinkSync(from, to);
-    }
+    const staged = stageManagedRuntime(this.root, this.templateDir);
     const spec = resolveManagedLaunch({
       templateDir: this.templateDir,
       profileDir: this.dir,
-      runtimeDir: this.root,
+      runtimeDir: staged.runtimeDir,
+      sandboxRuntimeDir: this.root,
+      platform: options?.platform,
+      nodePath: options?.nodePath,
+      home: options?.home,
     });
-    if (spec.providerExec && !existsSync(join(bin, "orca-provider-exec"))) {
-      symlinkSync(spec.providerExec, join(bin, "orca-provider-exec"));
+    if (spec.providerExec && !existsSync(join(staged.binDir, "orca-provider-exec"))) {
+      symlinkSync(spec.providerExec, join(staged.binDir, "orca-provider-exec"));
     }
     const child = spawn(spec.command, spec.args, {
-      cwd: homedir(), stdio: "ignore",
+      cwd: homedir(), stdio: ["ignore", "ignore", "pipe"],
       env: { ...process.env, ORCA_USER_DATA_PATH: this.dir, ORCA_USER_DATA: this.dir,
-        TMPDIR: temp, DO_NOT_TRACK: "1", ORCA_TELEMETRY_DISABLED: "1",
+        TMPDIR: staged.tempDir, DO_NOT_TRACK: "1", ORCA_TELEMETRY_DISABLED: "1",
         ORCA_DISABLE_REPO_REF_MAINTENANCE: "1", ORCA_AGENT_HOOKS_DISABLED: "1" },
     });
     this.server = child;
     let failed: Error | undefined;
     child.on("error", (error) => { failed = error; });
+
+    const stderr = child.stderr;
+    let stderrBuf: Buffer = Buffer.alloc(0);
+    let stderrDone = !stderr;
+    const stderrClosed = new Promise<void>((resolveDone) => {
+      if (!stderr) return resolveDone();
+      const markDone = () => {
+        if (stderrDone) return;
+        stderrDone = true;
+        resolveDone();
+      };
+      stderr.on("end", markDone);
+      stderr.on("close", markDone);
+      stderr.on("error", markDone);
+    });
+    const onStderrData = (chunk: Buffer | string) => {
+      const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+      stderrBuf = appendRollingTail(stderrBuf, buf, MAX_STDERR_BYTES);
+    };
+    stderr?.on("data", onStderrData);
+
+    const releaseStderr = (destroy: boolean) => {
+      if (!stderr) return;
+      stderr.off("data", onStderrData);
+      if (destroy) {
+        stderr.destroy();
+      } else {
+        stderrBuf = Buffer.alloc(0);
+        stderr.resume();
+        (stderr as { unref?: () => void }).unref?.();
+      }
+    };
+
     const runtime = join(this.dir, "orca-runtime.json");
-    const until = Date.now() + 60_000;
+    const until = Date.now() + (options?.timeoutMs ?? DEFAULT_LAUNCH_TIMEOUT_MS);
     while (Date.now() < until) {
       signal.throwIfAborted();
-      if (failed) throw failed;
+      if (failed) {
+        releaseStderr(true);
+        throw failed;
+      }
       if (child.exitCode !== null || child.signalCode) break;
-      if (child.pid && readJson<{ pid: number }>(runtime)?.pid === child.pid) return;
+      if (child.pid && readJson<{ pid: number }>(runtime)?.pid === child.pid) {
+        releaseStderr(false);
+        return;
+      }
       await sleep(150, signal);
     }
-    throw new UserError("Could not start the private Orca runtime. Check the profile and Orca logs.");
+    if ((child.exitCode !== null || child.signalCode) && !stderrDone) {
+      await waitForStderrDrain(stderrClosed, STDERR_DRAIN_MS, signal);
+    }
+    const message = formatLaunchFailure(child.exitCode, child.signalCode, stderrBuf);
+    releaseStderr(true);
+    throw new UserError(message, "Check the profile and Orca logs.");
   }
 
   async close(): Promise<void> {
@@ -307,6 +489,7 @@ export class ManagedOrca {
         child.kill("SIGTERM");
         await exited;
       }
+      child.stderr?.destroy();
       this.server = undefined;
     } finally {
       if (!this.server) rmSync(this.root, { recursive: true, force: true, maxRetries: 4 });
